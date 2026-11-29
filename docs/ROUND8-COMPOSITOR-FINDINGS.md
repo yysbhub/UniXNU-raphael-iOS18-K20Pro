@@ -298,3 +298,121 @@ ssh              ->  SSH_BACK
   （见 §8.3），那样 depth 2 + 全速也能安全。
 - 音量条的「纯黑」尚未在新内核上复验。
 
+
+## 11. 过渡期撕裂：0298 否证与 0299（ring 位置门控）
+
+### 11.1 现象与测量
+
+用户描述：撕裂只在**动态加载**时出现（锁屏亮屏、上滑解锁、进桌面那几下、首次开 App），
+完全静止时没有；进入桌面稳定后其余界面也没有。
+
+一次「锁屏 → 解锁」的 0.6 s 采样（固化版 round9）：
+
+```
+scanout_declines = 0        <- 全程没有任何一帧退回多图层/拷贝路径
+gpu_drops        57 -> 95   <- 与 gpu_hold_timeouts 同步增长
+swap_wait_timeouts 68 -> 116
+```
+
+即过渡期的异常**全部**来自 `gpuGateOpen()` 判定「GPU 还没画完」，而它同时决定丢帧。
+
+### 11.2 0298：缩短等待无效
+
+`0298` 把 gate 的等待上限从 50 ms（3 帧）收到 1.25 帧，用户实测：**撕裂与卡顿都无变化**。
+结论：问题不是「等太久」，而是丢帧判定本身建立在不可靠的信息上——`fPendFence` 只是换帧瞬间的
+seqno 快照，覆盖不到合成器为这一帧提交的、或仍在队列里没被执行的工作。
+
+### 11.3 0299：用 CP ring 位置判定
+
+`sweet_a630.c` 里本来就有可靠判据 `gpu_cp_idle_now()`：
+
+```c
+return gpu_r(A6XX_CP_RB_RPTR) == ring_wptr && sweet_gpu_fence_done(a630_dev.seqno);
+```
+
+它同时看 ring 读指针和 GPU 写回的 fence。直接用它做门控会太严（合成器往往已经把下一帧的
+命令排进 ring，等「完全空闲」等于等一帧）。所以改成**快照式**：
+
+- `swap()` 时记录 `fPendRing = sweet_gpu_ring_pos()`（当时的 ring 写位置，dword 下标）；
+- 上屏前要求 `sweet_gpu_ring_passed(fPendRing)`，即 `RPTR` 已追上该位置（用有符号差，天然处理回绕）；
+- 同时仍要求原来的 fence 通过。
+
+这样只等「截至本帧提交的工作被 GPU 读完」，不等之后排进来的工作，既不会串行化也不会漏掉本帧。
+
+**保险阀**：若 ring gate 连续 2 秒不放行（例如 GPU 挂起导致 RPTR 不动），本次启动内自动关闭该门控并
+打一行 `SWEET FB: ring gate off for this boot`，回退到 0298 的行为，不会把界面冻死。
+
+验证镜像：`backups/boot-round11-0299.img`（CI run 见提交记录）。判据：
+
+- 过渡期撕裂是否消失；
+- `kern.sweet_fb` 的 `gpu_drops` 是否还在涨（涨=仍在丢帧，只是不再撕裂）；
+- 日志里是否出现 `ring gate off`（出现=保险阀触发，说明 GPU 长时间没读 ring）。
+
+
+### 11.4 0299 否证：RPTR 不是「执行完成」
+
+`0299` 改用 CP ring 写位置做门控（等 `RPTR` 追上换帧时的位置）。用户实测：**无变化**。
+
+原因清楚了：**CP 的 RPTR 表示「命令已被解析」，不是「像素已画完」**——CP 远跑在 3D 流水线前面。
+所以门控条件永远瞬间满足，等于没加。这条记录留作后续别再走这个方向。
+
+### 11.5 0300：fence 写回的时机错了（真正的原因）
+
+`sweet_gpu_submit()` 的收尾顺序是：
+
+```c
+if (a630_stamps) {
+        ring_emit(pkt7(CP_WAIT_FOR_IDLE, 0));   /* the end stamp is the pipeline's, not the CP's (it runs ahead) */
+        ring_time(a630_dev.seqno, 1);
+}
+ring_emit(pkt7(CP_EVENT_WRITE, 4));
+ring_emit(CACHE_FLUSH_TS | CP_EVENT_WRITE_IRQ);   <- 这就是 kernel/userland 的 fence
+ring_emit(SCRATCH_VA + SCRATCH_FENCE);
+ring_emit(a630_dev.seqno);
+```
+
+原来的注释已经写明「the CP runs ahead」——但 `CP_WAIT_FOR_IDLE` 只在打点模式才发。于是
+`CACHE_FLUSH_TS` 是在 CP **解析到**该包时就被执行、写回 `SCRATCH_FENCE`，此时 3D 流水线可能还在画。
+这正好解释 `0281` 的实测：`scanout_us_max ≈ 624 µs`，fence 从来不等待。
+
+`0300` 把 `CP_WAIT_FOR_IDLE` 移到无条件路径（fence 包之前），fence 才真正代表「这一帧画完了」。
+配合 `0298` 的 1.25 帧门控上限：画完的上屏、没画完的丢弃，而不是把半成品推给面板。
+
+验证镜像：`backups/boot-round12-0300.img`。判据：
+
+- 过渡期撕裂是否消失（首要）；
+- `kern.sweet_fb` 的 `scanout_us_max` 是否从 ~640 µs 明显升高（升高=fence 真的在等了，预期 1–16 ms）；
+- 是否出现 `ring did NOT drain` / `SWEET GPU: submit` 报错或冻屏（出现说明 WAIT_FOR_IDLE 卡住，需回退）。
+
+
+### 11.6 0300 实测：fence 修好了，但视觉无变化 → 否证「半成品帧」假说
+
+`0300` 引导后实测（round12）：
+
+```
+scanout_us_max = 837 us     <- 仍在微秒级，没有出现毫秒级等待
+gpu_drops = 27 / scanout_frames = 236   <- gate 确实偶尔挡（fence 现在有意义）
+scanout_latched == scanout_frames == 236
+```
+
+用户观感：**过渡期撕裂无变化**。
+
+即：`CP_WAIT_FOR_IDLE` 让 fence 变成了真正的完成信号（这是对的，保留），但撕裂**不是**
+「半成品帧被推给面板」造成的——GPU 本来就在一帧内画得完（微秒级等待）。
+
+### 11.7 剩下的最可能解释：面板/DSI 带宽（未验证）
+
+现象组合只有它能同时解释：
+
+- 完全静止：面板自刷新自己那块内存，绝不撕裂；
+- 大范围更新（解锁、进桌面、首次加载）：撕裂出现；
+- 稳定后的小范围更新：撕裂消失。
+
+这与 `HANDOVER-GPU-SCANOUT.md` 里那张带宽表一致：1080x2340x4 = 10.11 MB/帧，60 Hz 需要 607 MB/s；
+4 lane @1.5 Gbps 理论 59.4 Hz（零余量），@1.2 Gbps 只有 47.5 Hz。若链路不足，面板一帧内收不完，
+表现就是「从上往下走的一条接缝」。而 GPU 侧任何门控都改变不了这个事实。
+
+**下一步取证**：扩展只读探针（`raphael_dsi`，已有 `armed` 与寄存器窗口），读出
+DSI 实际 lane 速率 / DSC 是否使能 / INTF 的 line count，用真实数字判定带宽是否够。
+若是带宽问题，可行方向只有：启用 DSC、降低像素格式、或把刷新率降到链路上限以内。
+
