@@ -1,0 +1,35 @@
+From: yysbhub <yysbhub@users.noreply.github.com>
+Subject: [PATCH] gpu: wait for pipeline idle before the fence write-back (0300)
+
+The submission path emitted CP_WAIT_FOR_IDLE only when a630_stamps was on, so the
+CACHE_FLUSH_TS that publishes the fence was processed as soon as the CP reached it -- and
+the CP runs ahead of the 3D pipeline (the old comment in place said exactly that). Every
+fence therefore passed immediately: 0281 measured scanout_us_max around 624 us where a
+real wait would have shown ~16000 us. A frame could then be handed to the panel while the
+GPU was still rendering it, which is the tearing left over from swapdepth=1.
+
+Emit the wait unconditionally before the fence packet.
+
+---
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+index c319c78..66e2459 100644
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -3998,8 +3998,16 @@ sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned co
+ 		ring_emit((uint32_t)(ib_iova[i] >> 32));
+ 		ring_emit(ib_dwords[i]);
+ 	}
++	/*
++	 * 0300: the fence must be written once the 3D pipeline has drained, not when the CP reaches the
++	 * packet -- the CP runs ahead of the pipeline (the old comment here said so). Without this the
++	 * CACHE_FLUSH_TS below was processed while the frame was still being rendered, so every fence
++	 * passed at once (0281 measured scanout_us_max ~624 us, i.e. it never waited) and a half-drawn
++	 * frame could be handed to the panel. That is the tearing that survives swapdepth=1: it shows
++	 * up exactly when the GPU is busy, i.e. during transitions.
++	 */
++	ring_emit(pkt7(CP_WAIT_FOR_IDLE, 0));
+ 	if (a630_stamps) {
+-		ring_emit(pkt7(CP_WAIT_FOR_IDLE, 0));   /* the end stamp is the pipeline's, not the CP's (it runs ahead) */
+ 		ring_time(a630_dev.seqno, 1);
+ 	}
+ 	ring_emit(pkt7(CP_EVENT_WRITE, 4));
