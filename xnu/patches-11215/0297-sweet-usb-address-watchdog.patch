@@ -2,15 +2,15 @@ From: yysbhub <yysbhub@users.noreply.github.com>
 Subject: [PATCH] usb: keep the static ue0 address there with a kernel watchdog (0297)
 
 The static 192.168.7.2 is added once in ud_if_create and never re-asserted, while iOS 18
-configd probes manual addresses with ARP and deletes the one whose probe it missed. When
-that happens IPv4 dies for the rest of the boot: the gadget stays enumerated but the phone
-stops answering, which reads as the USB link dropping (SSH and the UDP kernel log both go
-away, and usbipd still shows 1209:0001). Add ud_static_addr() and a kernel thread that
-puts the address back within two seconds whenever it is missing.
+configd probes manual addresses with ARP and deletes one whose probe it missed. When that
+happens IPv4 dies for the rest of the boot: the gadget stays enumerated but the phone stops
+answering, so SSH and the UDP kernel log both disappear (usbipd still shows 1209:0001).
+Add ud_static_addr() and a kernel thread that puts the address back within two seconds
+whenever it is missing.
 
 ---
 diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
-index 3cb72e3..a2f8083 100644
+index 3cb72e3..bb701e3 100644
 --- a/bsd/dev/sweet_usb.c
 +++ b/bsd/dev/sweet_usb.c
 @@ -40,6 +40,8 @@
@@ -27,6 +27,7 @@ index 3cb72e3..a2f8083 100644
  }
  
 +extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern int hz;
 +
 +/*
 + * 0297: the static address is added once at attach and nothing ever puts it back. IPConfiguration
@@ -82,8 +83,7 @@ index 3cb72e3..a2f8083 100644
 +		}
 +		if (ud_static_addr() == 0) {
 +			ifnet_set_flags(ud.ifp, IFF_UP, IFF_UP);
-+			printf("SWEET USB: ue0 192.168.7.2 put back (something removed it)
-+");
++			printf("SWEET USB: ue0 192.168.7.2 put back (something removed it)\n");
 +		}
 +	}
 +}
