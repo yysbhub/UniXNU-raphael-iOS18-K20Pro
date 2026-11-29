@@ -260,3 +260,41 @@ CI run 46236590589
 - `swaps` 在界面有交互时应持续增长；
 - 若仍卡死，`kern.sweet_fb_trace` 中最新 id 的 `scan` 是否非 0。
 
+
+## 10. 0296 / 0297 实机验证（2026-11-29 晚）
+
+镜像 `backups/boot-round9-0296-0297.img`（`kernel-round9`，CI run `46238161909`，`errors.txt` 0 B，
+内核 20,005,512 B），引导后实测：
+
+### 10.1 0296：锁屏不再卡死
+
+用户连续锁屏/解锁 3~5 次：**每次都进得去桌面**。同一轮里 `kern.sweet_fb`：
+
+```
+swaps=3469  scanout_frames=3374  scanout_latched=3374   （帧流持续，没有停摆）
+swap_wait_timeouts=97    （旧版卡死时是 4902，且以 ~40/s 增长；现在 ~0.6/s）
+gpu_drops=83             （丢帧仍在发生，但每帧都正常收尾，不再拖死 SwapWait）
+gpu_hold_timeouts=83     （GPU gate 仍在超时——fence 看不到合成器这一帧的写入，见 §8.3）
+```
+
+### 10.2 0297：USB 地址被删自动恢复
+
+在设备上主动执行 `/sbin/ifconfig ue0 192.168.7.2 -alias` 删掉地址，6 秒后：
+
+```
+ping 192.168.7.2  ->  2 packets transmitted, 2 received, 0% packet loss
+ssh              ->  SSH_BACK
+/sbin/ifconfig ue0 ->  inet 192.168.7.2 netmask 0xffffff00 broadcast 192.168.7.255
+```
+
+即看门狗在 2 秒的轮询周期内把地址补了回来。此前「SSH 用一会儿就断、且不会自己恢复」
+正是这个地址被删后没人补；现在链路会自愈，不必再重启整机。
+
+### 10.3 仍然存在的问题
+
+- **锁屏界面仍有撕裂/黑块，解锁进桌面后消失**。桌面路径已被 depth=1 修好，锁屏是另一条路径
+  （锁屏是整屏壁纸 + 时钟，GPU 在持续出帧）。结合 `gpu_hold_timeouts=83`，「GPU gate 超时就丢帧」
+  在锁屏这种连续出帧场景下触发得最多，丢的帧就是肉眼看到的缺口。下一步应解决 fence 的可见性
+  （见 §8.3），那样 depth 2 + 全速也能安全。
+- 音量条的「纯黑」尚未在新内核上复验。
+
