@@ -195,3 +195,68 @@ depth 1 每帧多等一次 latch（实测 `swap_wait_us` 约 9 ms），因此帧
    但这只影响 release 时机，救不了 CA 提前取 buffer 的问题；
 3. 若两者都不可行，depth 1 即是该平台的正确工程折中。
 
+
+## 9. 锁屏后卡死进不去桌面（2026-11-29 定位，补丁 0296）
+
+### 9.1 现象
+
+解锁一次、再锁屏之后，机器停在锁屏界面，触控、滑动都没反应，看着像「触控坏了」。
+
+### 9.2 实测数据（卡死当时，SSH 读取）
+
+```
+swaps=856          swaps_s=0.00        <- 不再产生新帧
+swap_waits=6213    -> 6412 (+199 / 5 s)
+swap_wait_timeouts=5543 -> 5742 (+199)  <- 每一次等待都超时
+swap_wait_us=25125  <- 等于 1.5 帧上限 25 ms，说明每次都跑满超时
+scanout_frames=837  scanout_latched=837 <- 已提交的帧全部正常上屏
+gpu_drops=14                             <- GPU gate 丢帧发生过
+SpringBoard 27 Ss / backboardd 59 Rs（存活，CPU 很低）
+```
+
+`kern.sweet_fb_trace` 尾部：
+
+```
+854 swap 87785316 scan 87786101 latch 87791469 done 87791469 wcall 87785769 wret 87791699
+855 swap 87872036 scan 0 latch 0 done 0 wcall 87872036 wret 0     <- 提交了，从未被扫描，SwapWait 从未成功
+856 swap 87953101 scan 0 latch 0 done 0 wcall 0 wret 0
+```
+
+即：有一个线程以 25 ms 一次、约 40 次/秒的节奏反复等 swap 855，永不成功，于是再也不出帧 ——
+画面停住，触摸自然“没反应”。**不是触控驱动的问题**（此前多次误判为触控失效）。
+
+### 9.3 根因
+
+`gpuGateOpen()` 在 GPU 50 ms 内没完成本帧写入时返回 2，`swapFired()` 走 0279 的丢帧分支：
+
+```c
+if (gate == 2) {
+        /* 0279: drop it rather than show a half-drawn frame; the panel keeps the last complete one. */
+        fb->fDirty = false;
+        ...release holds...;
+        return;
+}
+```
+
+它只清 `fDirty` 并释放 hold，**没有推进 `fSwapDone` / `fSwapScanID`**。而这两个计数只在真正扫描一帧时才前进
+（`zcPoll()`），于是 `swapReady(855)` 永远为假：`SwapWait(855)` 永远超时 Busy，CoreAnimation 无限重试，
+渲染线程停摆。depth 1 / depth 2 都会中招（depth 2 还多一个 `scan == id` 的条件）。
+
+### 9.4 修复（0296）
+
+丢帧分支在释放 hold 之前，把 `fSwapDone` / `fSwapScanID` / `fSwapPrevScan` 推进到被丢弃的那个 swap id，
+并补一条 trace 的 `done` 时间。面板仍然保持上一帧完整画面（丢帧的本意不变），但 swap 对 CA 而言已完成。
+
+```
+commit 70653ea  fb: complete a dropped scan-out swap so SwapWait cannot stall the compositor (0296)
+CI run 46236590589
+```
+
+### 9.5 复验判据
+
+新内核引导后，锁屏/解锁若干次，再读：
+
+- `swap_wait_timeouts` 不应再以每秒 ~40 的速率增长；
+- `swaps` 在界面有交互时应持续增长；
+- 若仍卡死，`kern.sweet_fb_trace` 中最新 id 的 `scan` 是否非 0。
+
