@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: run that holds the ios18-root artifact
-        required: true
-        default: "42624403683"
+        description: run that holds the ios18-root artifact (empty = latest successful ios18-root.yml run)
+        required: false
+        default: ""
       tag:
         description: release tag to publish
         required: false
@@ -31,8 +31,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p work
-          gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.run_id }}/artifacts" > work/arts.json
-          ID=$(python3 -c "import json;print([a['id'] for a in json.load(open('work/arts.json'))['artifacts'] if a['name']=='ios18-root'][0])")
+          RUN_ID="${{ inputs.run_id }}"
+          if [ -z "$RUN_ID" ]; then
+            gh api "repos/${{ github.repository }}/actions/workflows/ios18-root.yml/runs?status=success&per_page=5" > work/runs.json
+            RUN_ID=$(python3 -c "import json; r=json.load(open('work/runs.json')).get('workflow_runs',[]); print(r[0]['id'] if r else '')")
+            [ -n "$RUN_ID" ] || { echo "No successful ios18-root.yml run found"; exit 1; }
+            echo "Auto-selected run $RUN_ID"
+          fi
+          gh api "repos/${{ github.repository }}/actions/runs/$RUN_ID/artifacts" > work/arts.json
+          ID=$(python3 -c "import json;print([a['id'] for a in json.load(open('work/arts.json'))['artifacts'] if a['name']=='ios18-root' and not a.get('expired')][0])")
           echo "artifact $ID"
           gh api "repos/${{ github.repository }}/actions/artifacts/$ID/zip" > work/root.zip
           ls -l work/root.zip

@@ -26,3 +26,4 @@ venv/
 Thumbs.db
 *.swp
 logs/
+backups/

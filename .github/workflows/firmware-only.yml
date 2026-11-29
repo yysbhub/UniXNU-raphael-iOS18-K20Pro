@@ -35,9 +35,9 @@ on:
         type: choice
         options: [xiaomi-raphael, xiaomi-cepheus]
       kernel_run_id:
-        description: workflow run that holds the raphael-kernel artifact
+        description: workflow run that holds the raphael-kernel artifact (empty = latest successful xnu.yml run)
         required: false
-        default: "41798632101"
+        default: ""
       target:
         description: EDK II build target
         required: false
@@ -60,17 +60,31 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p inputs/raphael
+          RUN_ID="${{ inputs.kernel_run_id }}"
+          if [ -z "$RUN_ID" ]; then
+            curl -sL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/xnu.yml/runs?status=success&per_page=5" -o /tmp/runs.json
+            RUN_ID=$(python3 - <<'PY'
+          import json
+          runs = json.load(open('/tmp/runs.json')).get('workflow_runs', [])
+          print(runs[0]['id'] if runs else '')
+          PY
+            )
+            [ -n "$RUN_ID" ] || { echo "No successful xnu.yml run found in ${{ github.repository }}"; exit 1; }
+            echo "Auto-selected latest xnu.yml run: $RUN_ID"
+          fi
           curl -sL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ inputs.kernel_run_id }}/artifacts" -o /tmp/arts.json
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/$RUN_ID/artifacts" -o /tmp/arts.json
           ID=$(python3 - <<'PY'
           import json
           names = ('raphael-kernel', 'xnu-kernel')
-          arts = json.load(open('/tmp/arts.json'))['artifacts']
+          arts = json.load(open('/tmp/arts.json')).get('artifacts', [])
           for a in arts:
-            if a['name'] in names:
+            if a['name'] in names and not a.get('expired'):
               print(a['id']); break
           PY
           )
+          [ -n "$ID" ] || { echo "No valid kernel artifact found in run $RUN_ID"; exit 1; }
           curl -sL -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/$ID/zip" -o /tmp/k.zip
           python3 -c "import zipfile;zipfile.ZipFile('/tmp/k.zip').extractall('inputs/raphael')"

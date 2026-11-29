@@ -16,9 +16,13 @@ on:
         required: false
         default: ""
       gpu_firmware_url:
-        description: Release tag or directory URL with the GPU firmware (empty = skip)
+        description: Release tag with the GPU firmware (empty = skip)
         required: false
-        default: ""
+        default: "ios18-gpu-fw"
+      gpu_firmware_repo:
+        description: Repository hosting the GPU firmware release (empty = current repo)
+        required: false
+        default: "Gsjsjzhznsz/UniXNU-raphael-iOS18-K20Pro"
 
 permissions:
   contents: read
@@ -147,8 +151,10 @@ jobs:
           fi
           [ -f "$RAW" ] || { echo "no root.img"; exit 1; }
           mkdir -p /tmp/gpufw
+          FW_REPO="${{ inputs.gpu_firmware_repo }}"
+          [ -n "$FW_REPO" ] || FW_REPO="${{ github.repository }}"
           gh release download "${{ inputs.gpu_firmware_url }}" \
-            --repo "${{ github.repository }}" -D /tmp/gpufw --clobber
+            --repo "$FW_REPO" -D /tmp/gpufw --clobber
           ls -l /tmp/gpufw
           MNT=/mnt/renegade-research/gpufw-mnt
           mkdir -p "$MNT"
