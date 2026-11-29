@@ -5544,9 +5544,12 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
  */
 extern void hakios_ssh_inject_init(void);
 
+uint32_t hakios_wifi_init_entered;      /* 0304: how often hakios_wifi_init() was reached */
+
 void
 hakios_wifi_init(void)
 {
+	hakios_wifi_init_entered++;      /* 0304: visible even when the start returns before any log */
 	uint32_t on = 0, back = 0, done = 0;
 	uint64_t size = 0;
 	thread_t thread;

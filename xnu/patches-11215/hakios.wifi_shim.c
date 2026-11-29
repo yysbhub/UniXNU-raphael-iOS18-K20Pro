@@ -283,6 +283,9 @@ SYSCTL_INT(_kern, OID_AUTO, sweet_wifi_firmware_lookups, CTLFLAG_RD,
     &hakios_wifi_firmware_lookups, 0, "Wi-Fi firmware lookups");
 SYSCTL_INT(_kern, OID_AUTO, sweet_wifi_step, CTLFLAG_RD,
     (int *)&hakios_wifi_step_running, 0, "Wi-Fi start's current step");
+extern uint32_t hakios_wifi_init_entered;
+SYSCTL_INT(_kern, OID_AUTO, sweet_wifi_init_entered, CTLFLAG_RD,
+    (int *)&hakios_wifi_init_entered, 0, "how often hakios_wifi_init() was reached (0304)");
 
 /* ---- loader compatibility ---- */
 void
