@@ -1,0 +1,77 @@
+From: yysbhub <yysbhub@users.noreply.github.com>
+Subject: [PATCH] fb: optional scan-out rate cap to stay inside the DSI link budget (0302)
+
+0301 measured the link with DSI_STATUS bit 2: 81% busy with a static screen, 100% while
+animating. Every refresh sends a whole 10.11 MB frame, so at 60 Hz the link has no room
+and the panel is always mid-transfer -- the downward-moving seam during large updates.
+
+Add sweetfb_scanrate=N (Hz, 0 = every frame). Frames that arrive sooner than 1/N are
+dropped through the 0296 completion path, so SwapWait still answers and the panel keeps
+the last complete frame. N is a boot argument so one build can sweep 30/45/50 Hz.
+
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d7d934d..91c0569 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -543,6 +543,8 @@ public:
+ 	uint64_t      fRingGateT0;      /* 0299: first time the ring gate blocked (0 = not blocking) */
+ 	bool          fRingGateOff;     /* 0299: the ring never drained; gate disabled for this boot */
+ 	uint64_t      fDsiBusy, fDsiSamples;    /* 0301: vsync samples that found the DSI link pushing a frame */
++	uint32_t      fScanRateHz;      /* 0302: sweetfb_scanrate, 0 = show every frame */
++	uint64_t      fLastShowAbs;     /* 0302: when the last frame was handed to the pipe */
+ 	uint64_t      fPendAbs;         /* 0229: when it arrived */
+ 	int           gpuGateOpen(uint64_t now);   /* 0279: 1 open, 0 still drawing, 2 GPU never finished */
+ 	uint32_t      fSwapDepth;       /* sweetfb_swapdepth: 1 = SwapWait(N) waits until N latched, 2 (default) = until N-1 latched */
+@@ -1025,6 +1027,20 @@ AppleCLCD::start(IOService *provider)
+ 				fScanGpu = fScanCopy && sc == 2;
+ 				fScanBlitT = -1;
+ 				fScanPanel = fScanQueued = -1;
++				{
++					/*
++					 * 0302: the measurement that motivated this -- dsi_busy (0301) is 81% with a static screen and
++					 * 100% while animating: the DSI link spends every refresh sending a whole 10.11 MB frame, so
++					 * at 60 Hz there is no room and the panel is always mid-transfer (the moving seam). Showing
++					 * fewer frames leaves each transfer slack. 0 shows every frame.
++					 */
++					int scanRate = 0;
++					PE_parse_boot_argn("sweetfb_scanrate", &scanRate, sizeof(scanRate));
++					fScanRateHz = scanRate > 0 ? (uint32_t)scanRate : 0;
++					if (fScanRateHz != 0) {
++						IOLog("SWEET FB: scan-out limited to %u Hz (sweetfb_scanrate)\n", fScanRateHz);
++					}
++				}
+ 				if (fScanCopy) {
+ 					IOLog("SWEET FB: scan-out copy on (0235): frames are copied to three framebuffer-owned buffers, a swap is complete when copied\n");
+ 				}
+@@ -1468,13 +1484,20 @@ AppleCLCD::swapFired(OSObject *owner, IOTimerEventSource *)
+ 		/* 0241: the GPU scan-out copy needs no hold: it is queued behind the frame's own GPU work on the same ring */
+ 		if (!fb->scanGpuActive()) {
+ 			const int gate = fb->gpuGateOpen(mach_absolute_time());
++			/* 0302: too soon for the configured scan-out rate: drop like a missed GPU frame */
++			bool tooSoon = false;
++			if (fb->fScanRateHz != 0 && fb->fLastShowAbs != 0) {
++				uint64_t gap;
++				nanoseconds_to_absolutetime(1000000000ull / (uint64_t)fb->fScanRateHz, &gap);
++				tooSoon = mach_absolute_time() - fb->fLastShowAbs < gap;
++			}
+ 			if (gate == 0) {
+ 				IOLockUnlock(fb->fLock);
+ 				fb->fSwapTimer->setTimeoutUS(250);  /* 0229: the GPU is still drawing what was submitted before this swap */
+ 				return;
+ 			}
+-			if (gate == 2) {
+-				/* 0279: drop it rather than show a half-drawn frame; the panel keeps the last complete one. */
++			if (gate == 2 || tooSoon) {
++				/* 0279: drop it rather than show a half-drawn frame; 0302: or because the rate cap was hit. */
+ 				/*
+ 				 * 0296: a dropped frame is still finished for CoreAnimation. fSwapDone/fSwapScanID only advance when
+ 				 * a frame is scanned, so a drop here left SwapWait(id) unanswered: CoreAnimation polled it for ever
+@@ -1507,6 +1530,7 @@ AppleCLCD::swapFired(OSObject *owner, IOTimerEventSource *)
+ 		memcpy(taken, fb->fPendHold, sizeof(taken));
+ 		bzero(fb->fPendHold, sizeof(fb->fPendHold));
+ 	}
++	fb->fLastShowAbs = mach_absolute_time();        /* 0302 */
+ 	IOLockUnlock(fb->fLock);
+ 
+ 	fb->quietConsole();
