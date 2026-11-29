@@ -107,6 +107,21 @@ raphael_dsi_available(void)
 	return rd_check_armed();
 }
 
+/*
+ * 0301: read-only sample of DSI_STATUS bit 2 -- the command-mode MDP is pushing a frame right now.
+ * The framebuffer samples this once per vsync, so busy/samples is the share of the refresh period
+ * the DSI link spends sending the frame: the bandwidth utilisation. -1 when the window is not
+ * mapped (no raphael, or the DSI driver never came up), so the caller can leave the counters alone.
+ */
+int
+raphael_dsi_busy(void)
+{
+	if (rd_base == 0) {
+		return -1;
+	}
+	return (rd_rd(RDS_STATUS) & RDS_STATUS_CMD_MODE_MDP_BUSY) != 0;
+}
+
 /* Collect the read-only state. Caller holds rd_busy. */
 static void
 rd_collect(void)

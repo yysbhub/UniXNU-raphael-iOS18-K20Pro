@@ -1,0 +1,72 @@
+From: yysbhub <yysbhub@users.noreply.github.com>
+Subject: [PATCH] fb: sample DSI_STATUS bit 2 per vsync to measure link utilisation (0301)
+
+Read-only probe for the bandwidth question. One register read per vsync of DSI_STATUS bit 2
+('the command-mode MDP is pushing a frame'); busy/samples is the fraction of the refresh
+period the DSI link spends sending the frame. Near 1.0 means the link cannot deliver a whole
+frame inside one refresh -- a downward-moving seam during large updates; well below 1.0 rules
+bandwidth out. Reported as dsi_busy=<busy>/<samples> at the end of kern.sweet_fb, with the
+sampler itself in bsd/dev/raphael_dsi.c (raphael_dsi_busy). Nothing is written to the DSI
+controller.
+
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index edd9523..d7d934d 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -59,6 +59,7 @@ extern "C" uint32_t sweet_gpu_blit(uint64_t src_pa, uint32_t src_pitch, uint64_t
+ extern "C" bool sweet_gpu_fence_passed(uint32_t fence);                    /* bsd/dev/sweet_fb.c: sysctl kern.sweet_fb_hud (patch 0213) */
+ extern "C" uint32_t sweet_gpu_ring_pos(void);              /* bsd/dev/sweet_a630.c (0299) */
+ extern "C" bool sweet_gpu_ring_passed(uint32_t pos);
++extern "C" int raphael_dsi_busy(void);                        /* bsd/dev/raphael_dsi.c (0301) */
+ 
+ /*
+  * 0228: per-frame trace for frame pacing (sysctl kern.sweet_fb_trace). One record per swap id (ring of 128, index id & 127):
+@@ -541,6 +542,7 @@ public:
+ 	uint32_t      fPendRing;        /* 0299: CP ring write position when the pending swap arrived */
+ 	uint64_t      fRingGateT0;      /* 0299: first time the ring gate blocked (0 = not blocking) */
+ 	bool          fRingGateOff;     /* 0299: the ring never drained; gate disabled for this boot */
++	uint64_t      fDsiBusy, fDsiSamples;    /* 0301: vsync samples that found the DSI link pushing a frame */
+ 	uint64_t      fPendAbs;         /* 0229: when it arrived */
+ 	int           gpuGateOpen(uint64_t now);   /* 0279: 1 open, 0 still drawing, 2 GPU never finished */
+ 	uint32_t      fSwapDepth;       /* sweetfb_swapdepth: 1 = SwapWait(N) waits until N latched, 2 (default) = until N-1 latched */
+@@ -1233,6 +1235,20 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	uint64_t now = mach_absolute_time();
+ 	uint64_t count = ++fb->fVsyncCount;
+ 	fb->fSt.ticks++;
++	{
++		/*
++		 * 0301: one read-only sample per vsync of "the DSI link is sending a frame right now".
++		 * fDsiBusy/fDsiSamples is the share of the refresh period the link is busy, i.e. how close
++		 * the path is to its bandwidth limit.
++		 */
++		const int dsiBusy = raphael_dsi_busy();
++		if (dsiBusy >= 0) {
++			fb->fDsiSamples++;
++			if (dsiBusy > 0) {
++				fb->fDsiBusy++;
++			}
++		}
++	}
+ 	/*
+ 	 * 0216: with sweetfb_vsyncalign the notification carries the time of the latest panel vsync that SwapWait saw (the
+ 	 * MDP latch, a real vsync of the panel) projected forward by whole periods, and the timer is re-armed for the next
+@@ -1620,7 +1636,7 @@ AppleCLCD::statsTick(uint64_t now)
+ 	    "scancopy=%d scan_copies=%llu scan_copy_us=%u.%02u scan_copy_us_max=%llu scan_gpu=%d scan_gpu_copies=%llu scan_gpu_fallbacks=%llu "
+ 	    "scan_gpu_submit_fails=%llu scan_gpu_late=%llu scan_gpu_wait_us_max=%llu "
+ 	    "scanout_frames=%llu scanout_declines=%llu scanout_latched=%llu "
+-	    "scanout_us=%u.%02u scanout_us_max=%llu\n",
++	    "scanout_us=%u.%02u scanout_us_max=%llu dsi_busy=%llu/%llu\n",
+ 	    mode, hz, fFlushTicks, fHw ? 1 : 0, fFlip ? 1 : 0, smmu, fZcCleanMode == 0 ? "never" : (fZcCleanMode == 1 ? "always" : (fZcCleanMode == 2 ? "auto" : "tracked")),
+ 	    sweet_abs_us(now) / 1000000, winUS / 1000,
+ 	    swaps, SW_F2(PER_S(dSwaps)), coalesced, SW_F2(PER_S(dCoal)),
+@@ -1633,7 +1649,8 @@ AppleCLCD::statsTick(uint64_t now)
+ 	    fScanCopy && !fScanFailed ? 1 : 0, c.scanCopies, SW_F2(scAvg), sweet_abs_us(c.scanCopyMaxAbs),
+ 	    fScanGpu && !fScanGpuOff ? (fScanGpuRest ? 2 : 1) : 0, c.scanGpuCopies, c.scanGpuFallbacks,
+ 	    c.scanGpuSubmitFails, c.scanGpuLate, sweet_abs_us(c.scanGpuWaitMaxAbs),
+-	    c.scFrames, c.scDeclines, c.scLatched, SW_F2(scrAvg), sweet_abs_us(c.scSubmitMaxAbs));
++	    c.scFrames, c.scDeclines, c.scLatched, SW_F2(scrAvg), sweet_abs_us(c.scSubmitMaxAbs),
++	    fDsiBusy, fDsiSamples);
+ 	#undef PER_S
+ 	/*
+ 	 * Pacing line (patch 0264): one short IOLog line per stats window with the numbers that
