@@ -1,0 +1,48 @@
+From: yysbhub <yysbhub@users.noreply.github.com>
+Subject: [PATCH] fb: fix fSwapPrevScan, fLatchSeenAbs reset, and fSwapScanID ordering in scanoutPresent
+
+AppleCLCD::scanoutPresent() omitted the fSwapPrevScan shift, fLatchSeenAbs = 0
+reset, and pre-flush fSwapScanID update that scanAddr() performs (0216/0220).
+As a result, depth-2 swapReady() could read a stale fSwapPrevScan, zcPoll()
+could skip the fLatchSeenAbs release guard, and swapWait() pollers could see a
+flush clear before fSwapScanID was published. Save previous state before calling
+sweet_scanout_show(&f) and restore it if the pipe declines the frame.
+
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 71a211f..99dc95b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2719,8 +2719,24 @@ AppleCLCD::scanoutPresent(SweetSurface *s, uint32_t id, int32_t sx, int32_t sy,
+ 			}
+ 		}
+ 	}
++	/*
++	 * 0295: match scanAddr()'s swapsync and release-guard bookkeeping before sweet_scanout_show(&f)
++	 * triggers CTL flush: swapWait pollers seeing the flush clear must see the new fSwapScanID,
++	 * depth-2 swapReady needs fSwapPrevScan, and the new frame's latch must reset fLatchSeenAbs.
++	 */
++	const uint32_t prevScan = __atomic_load_n(&fSwapScanID, __ATOMIC_RELAXED);
++	const uint32_t prevPrev = __atomic_load_n(&fSwapPrevScan, __ATOMIC_RELAXED);
++	const uint64_t prevLatchSeen = fLatchSeenAbs;
++	if (fCurSwapID != prevScan) {
++		__atomic_store_n(&fSwapPrevScan, prevScan, __ATOMIC_RELEASE);
++	}
++	fLatchSeenAbs = 0;
++	__atomic_store_n(&fSwapScanID, fCurSwapID, __ATOMIC_RELEASE);
+ 	/* A nonzero result is returned only before show programs or triggers the pipe. */
+ 	if (sweet_scanout_show(&f) != 0) {
++		__atomic_store_n(&fSwapScanID, prevScan, __ATOMIC_RELEASE);
++		__atomic_store_n(&fSwapPrevScan, prevPrev, __ATOMIC_RELEASE);
++		fLatchSeenAbs = prevLatchSeen;
+ 		sweet_hold(s, false);
+ 		return zcDecline(25, "scanout: the pipe refused the frame (earlier flush not taken)", id);
+ 	}
+@@ -2731,7 +2747,6 @@ AppleCLCD::scanoutPresent(SweetSurface *s, uint32_t id, int32_t sx, int32_t sy,
+ 	fZcFront = true;
+ 	fLastFlush = sweet_scanout_flush_bits();        /* the pipe's own flush bits (VIG0/VIG1 + LM0 + CTL, 0272) */
+ 	__atomic_store_n(&fShotId, id, __ATOMIC_RELEASE);
+-	__atomic_store_n(&fSwapScanID, fCurSwapID, __ATOMIC_RELEASE);
+ 	if (++fScanoutFrames == 1) {
+ 		IOLog("SWEET FB: first GPU scanout: surface %u at iova %#x (stride %u), %ux%u -> %ux%u at %u,%u, no copy\n",
+ 		    id, iova, s->bytesPerRow, fLogicalW, fLogicalH, dstW, dstH, f.dst_x, f.dst_y);
