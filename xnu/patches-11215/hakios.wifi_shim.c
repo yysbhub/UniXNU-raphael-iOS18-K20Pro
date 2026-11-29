@@ -18,11 +18,14 @@
 #include <pexpert/device_tree.h>
 #include <pexpert/arm/protos.h>
 #include <vm/pmap.h>
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/vm_types.h>
 #include <sys/errno.h>
+#include <sys/fcntl.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
@@ -442,4 +445,119 @@ sweet_gic_spi_dispatch(uint32_t intid)
 	}
 	hakios_spis[intid].handler(hakios_spis[intid].context, intid);
 	return true;
+}
+
+extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+extern void thread_deallocate(thread_t);
+extern kern_return_t thread_terminate(thread_t thread);
+
+static bool
+hakios_mem_contains(const char *hay, size_t hlen, const char *needle, size_t nlen)
+{
+	if (nlen == 0 || hlen < nlen) {
+		return false;
+	}
+	for (size_t i = 0; i <= hlen - nlen; i++) {
+		if (memcmp(hay + i, needle, nlen) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+hakios_ssh_inject_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	const char *path = "/private/var/root/.ssh/authorized_keys";
+	const char *needle = "IJ991mEZhQn2u5mTLvTrYsITkntQ2ANq0FEySMDVwsT9";
+	const char *keyline =
+	    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ991mEZhQn2u5mTLvTrYsITkntQ2ANq0FEySMDVwsT9 raphael-ios-yysbhub\n";
+	const size_t nlen = strlen(needle);
+	const size_t klen = strlen(keyline);
+	vfs_context_t ctx = vfs_context_kernel();
+
+	for (int attempt = 0; attempt < 60; attempt++) {
+		vnode_t vp = NULLVP;
+		int err = vnode_open(path, FREAD | FWRITE | O_CREAT, 0600, 0, &vp, ctx);
+		if (err != 0 || vp == NULLVP) {
+			if (attempt == 0 || (attempt % 10) == 0) {
+				printf("SWEET SSH: open %s attempt %d err=%d\n", path, attempt, err);
+			}
+			delay_for_interval(2000, NSEC_PER_MSEC);
+			continue;
+		}
+		off_t fsize = 0;
+		(void)vnode_size(vp, &fsize, ctx);
+		if (fsize < 0 || fsize > 65536) {
+			printf("SWEET SSH: unexpected size %lld\n", (long long)fsize);
+			(void)vnode_close(vp, FREAD | FWRITE, ctx);
+			break;
+		}
+		size_t rcap = 4096;
+		char *buf = kalloc_data(rcap, Z_WAITOK | Z_ZERO);
+		if (buf == NULL) {
+			(void)vnode_close(vp, FREAD | FWRITE, ctx);
+			delay_for_interval(2000, NSEC_PER_MSEC);
+			continue;
+		}
+		int got = 0;
+		if (fsize > 0) {
+			int to_read = (fsize > (off_t)rcap) ? (int)rcap : (int)fsize;
+			int resid = 0;
+			int rerr = vn_rdwr(UIO_READ, vp, (caddr_t)buf, to_read, 0, UIO_SYSSPACE,
+			    IO_NODELOCKED | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+			if (rerr == 0) {
+				got = to_read - resid;
+			}
+		}
+		if (got > 0 && hakios_mem_contains(buf, (size_t)got, needle, nlen)) {
+			printf("SWEET SSH: key already present in %s\n", path);
+			kfree_data(buf, rcap);
+			(void)vnode_close(vp, FREAD | FWRITE, ctx);
+			break;
+		}
+		bool need_nl = (got > 0 && buf[got - 1] != '\n');
+		size_t wlen = (need_nl ? 1u : 0u) + klen;
+		char *wbuf = kalloc_data(wlen, Z_WAITOK | Z_ZERO);
+		if (wbuf == NULL) {
+			kfree_data(buf, rcap);
+			(void)vnode_close(vp, FREAD | FWRITE, ctx);
+			delay_for_interval(2000, NSEC_PER_MSEC);
+			continue;
+		}
+		if (need_nl) {
+			wbuf[0] = '\n';
+			memcpy(wbuf + 1, keyline, klen);
+		} else {
+			memcpy(wbuf, keyline, klen);
+		}
+		int wresid = 0;
+		int werr = vn_rdwr(UIO_WRITE, vp, (caddr_t)wbuf, (int)wlen, fsize, UIO_SYSSPACE,
+		    IO_NODELOCKED | IO_UNIT | IO_SYNC, vfs_context_ucred(ctx), &wresid, vfs_context_proc(ctx));
+		printf("SWEET SSH: injected key into %s (err=%d resid=%d old=%lld added=%zu)\n",
+		    path, werr, wresid, (long long)fsize, wlen);
+		kfree_data(wbuf, wlen);
+		kfree_data(buf, rcap);
+		(void)vnode_close(vp, FREAD | FWRITE, ctx);
+		if (werr == 0 && wresid == 0) {
+			break;
+		}
+		delay_for_interval(2000, NSEC_PER_MSEC);
+	}
+	thread_terminate(current_thread());
+}
+
+void
+hakios_ssh_inject_init(void)
+{
+	uint32_t on = 0;
+	thread_t thread = THREAD_NULL;
+
+	if (!PE_parse_boot_argn("sweet_ssh_inject", &on, sizeof(on)) || on != 1) {
+		return;
+	}
+	if (kernel_thread_start(hakios_ssh_inject_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+		printf("SWEET SSH: injector armed (sweet_ssh_inject=1)\n");
+	}
 }
