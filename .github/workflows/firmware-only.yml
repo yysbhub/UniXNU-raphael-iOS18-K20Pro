@@ -84,7 +84,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: b6ae99c17194e6a18fd819d3148e69fe405e91fc
+          ref: 8542980d02b4d2cc5c32ee3542de1760b2562aac
           path: unixnu
           submodules: recursive
 
@@ -124,20 +124,24 @@ jobs:
           git -C uefi apply --reject --whitespace=nowarn ../patches/aloha-guacamole.patch \
             || echo "NOTE: some aloha hunks were rejected (see *.rej) - re-applying below"
           python3 scripts/fix_aloha_tree.py uefi
+          # LinuxLoader reads "partition=NAME" from its LoadOptions, so the UniXNU
+          # menu can boot the Android image kept in another partition.
+          git -C uefi apply ../patches/aloha-loader-partition.patch
           find uefi -name '*.rej' -exec sh -c 'echo "--- REJECTED: $1"; cat "$1"' _ {} \; || true
           # Same story for the submodule list: `git submodule update --init --
           # <paths>` aborts on the first path this revision does not have.
           python3 scripts/prune_submodules.py uefi board.toml
-          # drivers/DarwinBoot is a SUBMODULE OF UniXNU, not of the Aloha tree
-          git -C unixnu/drivers/DarwinBoot apply ../../../patches/darwinboot-guacamole.patch
+          # drivers/DarwinBoot is a SUBMODULE OF UniXNU, not of the Aloha tree.
+          # The four bring-up patches are rebased onto this DarwinBoot as one:
+          # 32 MiB window alignment (4 KiB/16 KiB page builds), one-map-entry-at-
+          # a-time reservation (Mu's AllocatePages refuses multi-entry ranges)
+          # and a below-4G first pass. The diag hooks are not in this branch.
+          git -C unixnu/drivers/DarwinBoot apply ../../../patches/darwinboot-raphael-sync.patch
+          # The iOS entry draws the Apple mark on the framebuffer; Android keeps the logo partition.
+          git -C unixnu/drivers/DarwinBoot apply ../../../patches/darwinboot-apple-logo.patch
           # Bring-up diagnostics: after a failed entry UniXNU shows DarwinBoot's
           # failing step, the UEFI free-memory runs and its last log lines.
           git -C unixnu apply ../patches/unixnu-diag.patch
-          git -C unixnu/drivers/DarwinBoot apply ../../../patches/darwinboot-diag.patch
-          # Reserve the kernel window one memory-map entry at a time: Mu's
-          # AllocatePages refuses a range spanning several free entries.
-          git -C unixnu/drivers/DarwinBoot apply ../../../patches/darwinboot-window-split.patch
-          git -C unixnu/drivers/DarwinBoot apply ../../../patches/darwinboot-window-below4g.patch
           echo "diagnostic patches applied"
           sed -i 's|^TARGET_DEVICE = .*|TARGET_DEVICE = "${{ inputs.device }}"|' board.toml
           grep -n 'TARGET_DEVICE' board.toml
@@ -263,6 +267,22 @@ jobs:
           name: SM8150_EFI-${{ inputs.variant }}-${{ inputs.target }}.fd
           path: uefi/Build/SurfaceDuo1Pkg/${{ inputs.target }}_CLANGPDB/FV/SM8150_EFI.fd
           if-no-files-found: error
+
+      - name: Collect the firmware's loader apps
+        if: always()
+        run: |
+          mkdir -p out/loaders
+          find uefi/Build -iname 'LinuxLoader*.efi' -exec cp -v {} out/loaders/ \; 2>/dev/null || true
+          find uefi -iname 'LinuxLoader*.inf' | head -5 || true
+          ls -l out/loaders || true
+
+      - name: Upload loader apps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uefi-loaders
+          path: out/loaders
+          if-no-files-found: warn
 
       - name: Build the FAT payload (kernel + raphael ADT)
         run: python3 scripts/build-payload.py

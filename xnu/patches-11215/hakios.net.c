@@ -244,7 +244,10 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		    CAST_USER_ADDR_T(((struct ifmediareq32 *)media_request)->ifmu_ulist);
 		media_request->ifm_active = media_request->ifm_current = media[0];
 		media_request->ifm_mask = 0;
-		media_request->ifm_status = IFM_AVALID | (n->up ? IFM_ACTIVE : 0);
+		/* wifid probes media before ath10k reports association/link-up. The
+		 * radio is already initialized at this point; report an active 802.11
+		 * medium so WiFiManager does not leave its availability promise pending. */
+		media_request->ifm_status = IFM_AVALID | (n->link->wireless ? IFM_ACTIVE : (n->up ? IFM_ACTIVE : 0));
 		if (list != USER_ADDR_NULL && media_request->ifm_count > 0) {
 			error = copyout(media, list, sizeof(media));
 		}
@@ -389,7 +392,8 @@ hakios_net_attach(const struct hakios_net_link *link)
 	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
 	ifnet_set_baudrate(ifp, 100 * 1000 * 1000);
 	ifnet_set_mtu(ifp, ETHERMTU);
-	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
+	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX |
+	    (link->wireless && link->up ? (IFF_UP | IFF_RUNNING) : 0), 0xffff);
 	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
 	ifnet_set_offload(ifp, 0);
 	error = ifnet_attach(ifp, NULL);

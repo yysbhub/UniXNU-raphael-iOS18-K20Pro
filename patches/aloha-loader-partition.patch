@@ -1,0 +1,324 @@
+diff --git a/Platforms/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c b/Platforms/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
+index be884abd..62b9c39c 100644
+--- a/Platforms/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
++++ b/Platforms/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
+@@ -36,6 +36,9 @@
+ #include "KeyPad.h"
+ #include "LinuxLoaderLib.h"
+ #include <Protocol/DiskIo.h>
++#include <Protocol/SimpleFileSystem.h>
++#include <Protocol/LoadedImage.h>
++#include <Library/DevicePathLib.h>
+ #include <Protocol/EFIDisplayUtils.h>
+ #include <FastbootLib/FastbootMain.h>
+ #include <Library/DeviceInfo.h>
+@@ -48,6 +51,170 @@
+ #include <Library/HypervisorMvCalls.h>
+ #include <Library/UpdateCmdLine.h>
+ 
++
++/* Read Android.img from the volume this image was loaded from. The UniXNU menu
++ * starts this loader from the payload FAT, so the file is next to it; when the
++ * firmware's own BDS starts it (no such file) the normal partition path runs. */
++STATIC
++EFI_STATUS
++LinuxLoaderOpenPayloadVolume (EFI_SIMPLE_FILE_SYSTEM_PROTOCOL **FsOut, EFI_FILE_PROTOCOL **RootOut)
++{
++  EFI_STATUS                     Status;
++  EFI_LOADED_IMAGE_PROTOCOL     *Loaded = NULL;
++  EFI_DEVICE_PATH_PROTOCOL      *Remaining = NULL;
++  EFI_HANDLE                     Handle = NULL;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
++  EFI_FILE_PROTOCOL             *Root = NULL;
++
++  *FsOut = NULL; *RootOut = NULL;
++  if (gImageHandle == NULL) return EFI_NOT_FOUND;
++  Status = gBS->HandleProtocol (gImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Loaded);
++  if (EFI_ERROR (Status) || (Loaded == NULL)) return Status;
++  Handle = Loaded->DeviceHandle;
++  if (Handle != NULL) {
++    Status = gBS->HandleProtocol (Handle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
++  } else {
++    Status = EFI_NOT_FOUND;
++  }
++  if (EFI_ERROR (Status) && (Loaded->FilePath != NULL)) {
++    Remaining = DuplicateDevicePath (Loaded->FilePath);
++    if (Remaining != NULL) {
++      Handle = NULL;
++      Status = gBS->LocateDevicePath (&gEfiSimpleFileSystemProtocolGuid, &Remaining, &Handle);
++      if (!EFI_ERROR (Status) && (Handle != NULL)) {
++        Status = gBS->HandleProtocol (Handle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
++      }
++      FreePool (Remaining);
++    }
++  }
++  if (EFI_ERROR (Status) || (Fs == NULL)) return EFI_NOT_FOUND;
++  Status = Fs->OpenVolume (Fs, &Root);
++  if (EFI_ERROR (Status)) return Status;
++  *FsOut = Fs; *RootOut = Root;
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++LinuxLoaderReadFromVolume (EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs, VOID **Buffer, UINTN *Size)
++{
++  EFI_STATUS          Status;
++  EFI_FILE_PROTOCOL  *Root = NULL;
++  EFI_FILE_PROTOCOL  *File = NULL;
++  EFI_FILE_INFO      *FileInfo = NULL;
++  UINTN               InfoSize = 0;
++  UINTN               ReadSize;
++  STATIC CONST CHAR16 *Candidates[] = { L"\\Android.img", L"Android.img", L"/Android.img" };
++  UINTN               Index;
++  BOOLEAN             Opened = FALSE;
++
++  *Buffer = NULL; *Size = 0;
++  Status = Fs->OpenVolume (Fs, &Root);
++  if (EFI_ERROR (Status)) return Status;
++  for (Index = 0; Index < ARRAY_SIZE (Candidates); Index++) {
++    Status = Root->Open (Root, &File, (CHAR16 *)Candidates[Index], EFI_FILE_MODE_READ, 0);
++    if (!EFI_ERROR (Status)) { Opened = TRUE; break; }
++  }
++  if (!Opened) { Root->Close (Root); return EFI_NOT_FOUND; }
++  Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, NULL);
++  if (Status != EFI_BUFFER_TOO_SMALL) { File->Close (File); Root->Close (Root); return Status; }
++  FileInfo = AllocatePool (InfoSize);
++  if (FileInfo == NULL) { File->Close (File); Root->Close (Root); return EFI_OUT_OF_RESOURCES; }
++  Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, FileInfo);
++  if (EFI_ERROR (Status) || (FileInfo->FileSize == 0)) {
++    FreePool (FileInfo); File->Close (File); Root->Close (Root);
++    return EFI_ERROR (Status) ? Status : EFI_END_OF_FILE;
++  }
++  *Buffer = AllocatePages (EFI_SIZE_TO_PAGES ((UINTN)FileInfo->FileSize));
++  if (*Buffer == NULL) { FreePool (FileInfo); File->Close (File); Root->Close (Root); return EFI_OUT_OF_RESOURCES; }
++  ReadSize = (UINTN)FileInfo->FileSize;
++  Status = File->Read (File, &ReadSize, *Buffer);
++  FreePool (FileInfo); File->Close (File); Root->Close (Root);
++  if (EFI_ERROR (Status)) { FreePages (*Buffer, EFI_SIZE_TO_PAGES (ReadSize)); *Buffer = NULL; return Status; }
++  *Size = ReadSize;
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++LinuxLoaderTryPayloadFile (VOID **Buffer, UINTN *Size)
++{
++  EFI_STATUS                       Status;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
++  EFI_FILE_PROTOCOL               *Root = NULL;
++  EFI_HANDLE                      *Handles = NULL;
++  UINTN                            Count = 0;
++  UINTN                            Index;
++
++  *Buffer = NULL; *Size = 0;
++  Status = LinuxLoaderOpenPayloadVolume (&Fs, &Root);
++  if (!EFI_ERROR (Status) && (Root != NULL)) {
++    Root->Close (Root);
++    Status = LinuxLoaderReadFromVolume (Fs, Buffer, Size);
++    if (!EFI_ERROR (Status)) return Status;
++  }
++  /* The payload image may not carry a volume handle of its own: try every
++   * SimpleFileSystem the firmware publishes. */
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
++  if (EFI_ERROR (Status)) return Status;
++  for (Index = 0; Index < Count; Index++) {
++    Status = gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
++    if (EFI_ERROR (Status)) continue;
++    Status = LinuxLoaderReadFromVolume (Fs, Buffer, Size);
++    if (!EFI_ERROR (Status)) { FreePool (Handles); return EFI_SUCCESS; }
++  }
++  FreePool (Handles);
++  return EFI_NOT_FOUND;
++}
++
++/* The Android boot image read from a file in the payload volume ("file=PATH"). */
++STATIC VOID  *mBootFileBuffer;
++STATIC UINTN mBootFileSize;
++
++
++/* Read "partition=NAME" from the LoadOptions the caller (UniXNU) put on the
++ * image, so the same LinuxLoader can boot an Android image kept in another
++ * partition. NULL keeps the default boot/recovery choice. */
++CHAR8 *
++LinuxLoaderPartitionOverride (VOID)
++{
++  STATIC CHAR8              Name[32];
++  EFI_LOADED_IMAGE_PROTOCOL *Loaded = NULL;
++  CHAR16                    *Args;
++  CHAR16                    *Hit;
++  UINTN                     Index;
++
++  if (gImageHandle == NULL) {
++    return NULL;
++  }
++  if (EFI_ERROR (gBS->HandleProtocol (gImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Loaded)) ||
++      (Loaded == NULL) || (Loaded->LoadOptions == NULL)) {
++    return NULL;
++  }
++  Args = (CHAR16 *)Loaded->LoadOptions;
++  Hit = StrStr (Args, L"file=");
++  if (Hit != NULL) {
++    Hit += StrLen (L"file=");
++    Name[0] = 'f'; Name[1] = 'i'; Name[2] = 'l'; Name[3] = 'e'; Name[4] = ':';
++    for (Index = 0; (Index + 6 < sizeof (Name)) && (Hit[Index] != 0) &&
++                    (Hit[Index] != L' ') && (Hit[Index] != L','); Index++) {
++      Name[Index + 5] = (CHAR8)Hit[Index];
++    }
++    Name[Index + 5] = '\0';
++    return (Index == 0) ? NULL : Name;
++  }
++  Hit = StrStr (Args, L"partition=");
++  if (Hit == NULL) {
++    return NULL;
++  }
++  Hit += StrLen (L"partition=");
++  for (Index = 0; (Index + 1 < sizeof (Name)) && (Hit[Index] != 0) && (Hit[Index] != L' ') && (Hit[Index] != L','); Index++) {
++    Name[Index] = (CHAR8)Hit[Index];
++  }
++  Name[Index] = '\0';
++  return (Index == 0) ? NULL : Name;
++}
++
+ #define MAX_APP_STR_LEN 64
+ #define MAX_NUM_FS 10
+ #define DEFAULT_STACK_CHK_GUARD 0xc0c0c0c0
+@@ -220,7 +387,7 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+   //Status = GetKeyPress (&KeyPressed);
+   //if (Status == EFI_SUCCESS) {
+   //  if (KeyPressed == SCAN_DOWN)
+-      BootIntoFastboot = TRUE;
++  //    BootIntoFastboot = TRUE;   /* debug leftover: forced every boot into fastboot */
+   //  if (KeyPressed == SCAN_UP)
+   //    BootIntoRecovery = TRUE;
+   //  if (KeyPressed == SCAN_ESC)
+@@ -239,7 +406,8 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+ 
+   switch (BootReason) {
+   case FASTBOOT_MODE:
+-    BootIntoFastboot = TRUE;
++    /* Chainloaded from the UniXNU menu the bootloader's fastboot reason is
++     * not ours: keep going to the normal boot path. */
+     break;
+   case RECOVERY_MODE:
+     BootIntoRecovery = TRUE;
+@@ -305,7 +473,25 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+     Info.MultiSlotBoot = MultiSlotBoot;
+     Info.BootIntoRecovery = BootIntoRecovery;
+     Info.BootReasonAlarm = BootReasonAlarm;
+-    Status = LoadImageAndAuth (&Info);
++    {
++      Status = LinuxLoaderTryPayloadFile (&mBootFileBuffer, &mBootFileSize);
++      if (Status == EFI_SUCCESS) {
++        Info.NumLoadedImages = 2;
++        Info.Images[0].Name = "boot";
++        Info.Images[0].ImageBuffer = mBootFileBuffer;
++        Info.Images[0].ImageSize = mBootFileSize;
++        Info.Images[1].Name = "recovery";
++        Info.Images[1].ImageBuffer = mBootFileBuffer;
++        Info.Images[1].ImageSize = mBootFileSize;
++        DEBUG ((EFI_D_INFO, "LinuxLoader: Android.img from the payload volume (%u bytes)\n", (UINT32)mBootFileSize));
++      } else {
++        /* Diagnostic: the payload file could not be read. Hang here so the
++         * device shows no fastboot menu, which tells the two failure paths
++         * apart on the bench. */
++        CpuDeadLoop ();
++        Status = LoadImageAndAuth (&Info);
++      }
++    }
+     if (Status != EFI_SUCCESS) {
+       DEBUG ((EFI_D_ERROR, "LoadImageAndAuth failed: %r\n", Status));
+       goto fastboot;
+@@ -316,7 +502,13 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+       DEBUG ((EFI_D_ERROR, "Failed to wait for display completion: %r\n",
+                   Status));
+     }
+-    BootLinux (&Info);
++    Status = BootLinux (&Info);
++    if (EFI_ERROR (Status)) {
++      CHAR8 Tag[20];
++      AsciiSPrint (Tag, sizeof (Tag), "FAILB%08x", (UINT32)Status);
++      FastbootMenuSetTag (Tag);
++      DEBUG ((EFI_D_ERROR, "LinuxLoader: BootLinux failed: %r\n", Status));
++    }
+   }
+ 
+ fastboot:
+diff --git a/Platforms/QcomModulePkg/Include/Library/DrawUI.h b/Platforms/QcomModulePkg/Include/Library/DrawUI.h
+index 72260dd0..f4d8ea4f 100644
+--- a/Platforms/QcomModulePkg/Include/Library/DrawUI.h
++++ b/Platforms/QcomModulePkg/Include/Library/DrawUI.h
+@@ -166,4 +166,6 @@ EFI_STATUS BackUpBootLogoBltBuffer (VOID);
+ VOID RestoreBootLogoBitBuffer (VOID);
+ VOID FreeBootLogoBltBuffer (VOID);
+ VOID DrawMenuInit (VOID);
++VOID FastbootMenuSetTag (CONST CHAR8 *Tag);
++
+ #endif
+diff --git a/Platforms/QcomModulePkg/Include/Library/LinuxLoaderLib.h b/Platforms/QcomModulePkg/Include/Library/LinuxLoaderLib.h
+index 5bab90fc..e6463e57 100644
+--- a/Platforms/QcomModulePkg/Include/Library/LinuxLoaderLib.h
++++ b/Platforms/QcomModulePkg/Include/Library/LinuxLoaderLib.h
+@@ -194,4 +194,9 @@ WriteBlockToPartition (EFI_BLOCK_IO_PROTOCOL *BlockIo,
+                    IN UINT64 Offset,
+                    IN UINT64 Size,
+                    IN VOID *Image);
++
++/* The partition the Android boot image is read from, when the image was
++   started with "partition=NAME" in its LoadOptions (the UniXNU menu). */
++CHAR8 *LinuxLoaderPartitionOverride (VOID);
++
+ #endif
+diff --git a/Platforms/QcomModulePkg/Library/BootLib/BootLinux.c b/Platforms/QcomModulePkg/Library/BootLib/BootLinux.c
+index 2e3003a4..cdbfa278 100644
+--- a/Platforms/QcomModulePkg/Library/BootLib/BootLinux.c
++++ b/Platforms/QcomModulePkg/Library/BootLib/BootLinux.c
+@@ -940,11 +940,14 @@ BootLinux (BootInfo *Info)
+   Status = GetImage (Info,
+                      &BootParamlistPtr.ImageBuffer,
+                      (UINTN *)&BootParamlistPtr.ImageSize,
+-                     ((!Info->MultiSlotBoot ||
+-                        IsDynamicPartitionSupport ()) &&
+-                        (Recovery &&
+-                        !IsBuildUseRecoveryAsBoot ()))?
+-                        "recovery" : "boot");
++                     (LinuxLoaderPartitionOverride () != NULL &&
++                      AsciiStrnCmp (LinuxLoaderPartitionOverride (), "file:", 5) != 0)?
++                        LinuxLoaderPartitionOverride () :
++                        (((!Info->MultiSlotBoot ||
++                           IsDynamicPartitionSupport ()) &&
++                           (Recovery &&
++                           !IsBuildUseRecoveryAsBoot ()))?
++                           "recovery" : "boot"));
+   if (Status != EFI_SUCCESS ||
+       BootParamlistPtr.ImageBuffer == NULL ||
+       BootParamlistPtr.ImageSize <= 0) {
+diff --git a/Platforms/QcomModulePkg/Library/BootLib/FastbootMenu.c b/Platforms/QcomModulePkg/Library/BootLib/FastbootMenu.c
+index a7ffcb97..820b523d 100644
+--- a/Platforms/QcomModulePkg/Library/BootLib/FastbootMenu.c
++++ b/Platforms/QcomModulePkg/Library/BootLib/FastbootMenu.c
+@@ -43,7 +43,7 @@
+ STATIC OPTION_MENU_INFO gMenuInfo;
+ 
+ STATIC MENU_MSG_INFO mFastbootOptionTitle[] = {
+-    {{"Start"},
++    {{"ZXCVB"},
+      BIG_FACTOR,
+      BGR_GREEN,
+      BGR_BLACK,
+@@ -340,3 +340,15 @@ VOID DisplayFastbootMenu (VOID)
+     DEBUG ((EFI_D_INFO, "Display menu is not enabled!\n"));
+   }
+ }
++
++/* Replace the first fastboot menu entry with a bench marker (why the boot
++ * path came back). Used by the chainloaded LinuxLoader diagnostics. */
++VOID
++FastbootMenuSetTag (CONST CHAR8 *Tag)
++{
++  if (Tag == NULL) {
++    return;
++  }
++  AsciiStrnCpyS (mFastbootOptionTitle[0].Msg, MAX_MSG_SIZE, Tag, MAX_MSG_SIZE - 1);
++}
++
