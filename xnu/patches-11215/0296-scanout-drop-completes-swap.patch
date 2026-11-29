@@ -1,0 +1,42 @@
+From: yysbhub <yysbhub@users.noreply.github.com>
+Subject: [PATCH] fb: complete a dropped scan-out swap instead of leaving SwapWait unanswered (0296)
+
+0279 drops a frame the GPU never finished instead of showing it half drawn. The drop did not
+advance fSwapDone/fSwapScanID, and those only move when a frame is scanned, so SwapWait for that
+swap id never completed: CoreAnimation retried every 25 ms (~40 a second, one thread blocked for
+good) and stopped submitting frames. On raphael that froze the UI on the lock screen with the
+panel left showing its last complete frame (swap_wait_timeouts climbing by ~199 per 5 s, swaps
+frozen). Advance the bookkeeping to the dropped id before the frame is released; the panel still
+keeps the previous frame, which is what the drop is for.
+
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 99dc95b..ccdb925 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1424,6 +1424,25 @@ AppleCLCD::swapFired(OSObject *owner, IOTimerEventSource *)
+ 			}
+ 			if (gate == 2) {
+ 				/* 0279: drop it rather than show a half-drawn frame; the panel keeps the last complete one. */
++				/*
++				 * 0296: a dropped frame is still finished for CoreAnimation. fSwapDone/fSwapScanID only advance when
++				 * a frame is scanned, so a drop here left SwapWait(id) unanswered: CoreAnimation polled it for ever
++				 * (25 ms per try, ~40 tries a second) and stopped submitting frames -- the UI froze on the lock
++				 * screen with the panel showing its last complete frame. Advance the bookkeeping before the frame is
++				 * released so the swap completes; the panel keeps the previous frame, which is the point of the drop.
++				 */
++				const uint32_t dropId = get32(fb->fPending, 0x50);
++				const uint32_t dropPrev = __atomic_load_n(&fb->fSwapScanID, __ATOMIC_ACQUIRE);
++				if ((int32_t)(dropId - dropPrev) > 0) {
++					__atomic_store_n(&fb->fSwapPrevScan, dropPrev, __ATOMIC_RELEASE);
++					__atomic_store_n(&fb->fSwapScanID, dropId, __ATOMIC_RELEASE);
++				}
++				if ((int32_t)(dropId - __atomic_load_n(&fb->fSwapDone, __ATOMIC_ACQUIRE)) > 0) {
++					__atomic_store_n(&fb->fSwapDone, dropId, __ATOMIC_RELEASE);
++				}
++				if (struct sweet_fb_trace_rec *tr = sweet_fb_trace_of(dropId)) {
++					tr->done = mach_absolute_time();
++				}
+ 				fb->fDirty = false;
+ 				memcpy(taken, fb->fPendHold, sizeof(taken));
+ 				bzero(fb->fPendHold, sizeof(fb->fPendHold));

@@ -239,8 +239,15 @@ artifact 名 `xnu-kernel`（`kernel.development.sweet`）。**已修**：暂存�
 debug=0xc serial=3 cpus=8 rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1
 launchd_unsecure_cache=1 wdt=-1 sweetfb_hz=60 sweetusb=2 sweetarm64e=1 sweetlog=0
 sweetgpu=8 sweetgpufreq=g ufsrw=1 rootrw=1 sweetfb_noconsole=1 sweetfb_statlog=1
-sweetfb_mdp=1 sweetfb_scale=2 sweetfb_scanout=1
+sweetfb_mdp=1 sweetfb_scale=2 sweetfb_scanout=1 sweetfb_swapdepth=1
 ```
+
+> **2026-11-29 新增 `sweetfb_swapdepth=1`（重要）**：默认 depth 2 时 `SwapWait(N)` 在 N-1 latch 就返回，
+> CoreAnimation 立刻在面板正在扫描的那块 surface 上画下一帧 —— 这就是"随内容移动的黑块 + 从下往上走的接缝"。
+> depth 1 让它必须等到 N 自己上屏，实机确认**撕裂与黑块完全消失**（代价是每帧多等一次 latch；
+> 同时建议 `sweetfb_latepresent=0`、`sweetfb_latchguard=0`，它们在 depth 1 下只增加延迟）。
+> 验证镜像：`backups/boot-round8-depth1-fast.img`，详见
+> [ROUND8-COMPOSITOR-FINDINGS.md](ROUND8-COMPOSITOR-FINDINGS.md) §8。
 
 **不要**加 `sweetfb_zc` / `sweetfb_hw` / `sweetfb_flip`：
 `zc` 会去用 beryllium 硬编码的 low pool；`hw` 会重写 pipe 寄存器让 `scanout_init` 认不出来。

@@ -1,0 +1,197 @@
+# Round 8：黑块/撕裂根因否证——问题在 Metal 合成器，不在显示路径
+
+日期：2026-11-29。设备：Redmi K20 Pro (raphael)，镜像 `backups/boot-round7-0295.img`
+（0295 内核，`fastboot boot` 临时引导，未写任何分区）。
+
+## 0. 一句话结论
+
+**黑块与"随内容移动的撕裂"是 Chlorophyll 的 Metal 合成器写进画面的，不是 framebuffer /
+scanout / DSI 路径产生的。** 把 `backboardd` 切回原生（CPU）合成器后，黑块完全消失；
+换回 Metal 后复现。过去 7 轮针对 `scanoutPresent()` / swapsync / latch 的修补不可能修好它。
+
+## 1. 决定性 A/B（本轮新证据）
+
+切换手段是仓库自带的运行期开关，不需要重新构建内核：
+
+```sh
+# 切到原生 CPU 合成器
+touch /private/var/tmp/bgmtl-bb.off
+/var/jb/usr/bin/kill -9 <backboardd pid>        # 注：设备上没有 killall/PlistBuddy/plutil
+```
+
+`/private/var/tmp/bgmtl-env.log` 原文：
+
+```
+bgmtl-env: pid 60  /usr/libexec/backboardd: BGMTL_BB=1 (Metal)      <- 切换前
+bgmtl-env: pid 382 /usr/libexec/backboardd: stock (bgmtl-bb.off present)  <- 切换后
+bgmtl-env: pid 453 /usr/libexec/backboardd: BGMTL_BB=1 (Metal)      <- 删掉 bb.off 后再切回
+```
+
+用户在同一台机器、同一镜像上的实机观察：
+
+| 合成器 | 黑块 | 音量条 |
+|---|---|---|
+| Metal (BGMTL_BB=1) | 滑动时出现 | 按音量−：纯黑竖条 |
+| 原生 CPU (stock) | **完全消失** | 完全不出现 |
+
+配合用户补充的"静止状态没有黑块/撕裂，一滑动就出现"，说明黑块是**逐帧写进合成结果**的，
+而不是面板静态缺陷、也不是显示端读到了旧帧。
+
+历史证据同向：`docs/HANDOVER-GPU-SCANOUT.md` §7 记录的 `sweetfb_scanout=0`（纯 CPU 拷贝）
+下黑块依旧——那时合成器仍是 Metal。两条独立路径都指向合成器输出本身。
+
+## 2. 本轮排除的其它假设
+
+| 假设 | 做法 | 结果 |
+|---|---|---|
+| 半透明/毛玻璃材质(backdrop blur)坏掉 → 黑 | 设置 → 辅助功能 → 显示与文字大小 → 降低透明度 = 开 | **无效**，黑块仍在；音量条依旧只有"概率出现纯黑条" |
+| 多图层走无 alpha 混合的拷贝路径 | 统计 `kern.sweet_fb` 的 `scanout_declines` / `copy_frames` | **否定**：800 帧窗口内 `scanout_declines=0`、`copy_frames=1`，全部单层整画布直扫 |
+| 音量上键没被驱动识别 | 抓 `SWEET KEYS` / `SWEET HID` 内核日志 | **否定**：两键都送达 —— `key=1 → 0xe9 (VolumeIncrement)`，`key=2 → 0xea (VolumeDecrement)` |
+| GPU 还没画完就把帧交给面板 | `0281` 在 `scanoutPresent()` 提交前排空 GPU fence | **无效且空转**：`scanout_us_max ≈ 624 µs`，fence 每次都立即通过，说明它看不到合成器这一帧的写入 |
+
+**关于音量条的"左侧/右侧"**：不是渲染镜像错误。移植把设备身份报成 iPhone11,8 (D22 / XR)，
+而 XR 的音量键在**左侧**；K20 Pro 的实体音量键在右侧。这是身份信息与硬件不一致导致的，
+属外观问题，与黑块无关。
+
+**关于"音量上完全不出现"**：HID 事件确实送达。优先怀疑音量已在上限/系统无音频路由导致
+数值不变而不弹 HUD，而不是输入驱动丢键。
+
+## 3. 为什么会这样（当前判断，未完全证实）
+
+Metal 合成器每帧把内容渲染进 CA 交出的 IOSurface；我们只是把这张 surface 交给面板。
+若合成器在**尚未写完**时就被上屏，未画到的区域即是黑块，接缝随扫描下移——这与"只在滑动时出现"、
+"黑块随内容移动"完全吻合。`0281` 的 fence 语义不足以覆盖合成器的写入（见上表最后一行）。
+
+要最终区分「竞态（帧没画完就上屏）」与「合成器自身写黑（分块/解析错误）」，
+需要在黑块出现时抓 `kern.sweet_fb_shot`（面板实际扫描的那一帧）逐像素看：
+黑区若是半绘制状态 → 竞态；若是整齐的 tile 对齐方块 → GMEM 分块/解析错误。
+
+## 4. 下一步（按代价排序）
+
+1. **给 backboardd 加 freedreno 调试开关**（不需要重新构建内核）：
+   `/var/jb/usr/bin/launchctl setenv FD_MESA_DEBUG sysmem` 后重启 backboardd。
+   `sysmem` 绕过 GMEM 分块渲染；若黑块消失，即证明是分块/解析路径的问题。
+   可依次试 `sysmem` / `nobin` / `inorder`。
+2. **抓帧取证**：`sysctl -b kern.sweet_fb_shot`（375x812 BGRA，16 字节头 `SHOT`+w+h+bpr），
+   解码见 `.work/shot2png.py`。需要在滑动/音量条出现的瞬间连拍。
+3. 若确认是合成器 bug：修 Chlorophyll（`libbgair.dylib` / `bgmtl-inject.dylib`，
+   上游预编译件），或在 root 镜像里换一版。
+4. 临时可用性兜底：`bgmtl-bb.off` 走 CPU 合成器（画面正确，但约 10 fps）。
+
+## 5. 本轮踩到的操作坑（会浪费下一个人同样的时间）
+
+- 设备上**没有** `killall`、`PlistBuddy`、`plutil`、`notifyutil`、`defaults`；
+  有 `/var/jb/usr/bin/kill`、`/var/jb/usr/bin/launchctl`、`/var/jb/usr/bin/od`。
+- **USB CDC-ECM 链路随息屏断开，亮屏后不会自己恢复**，必须重新引导（`fastboot boot`）。
+  因此每次 SSH 会话窗口很短：先做完所有事，再让用户看效果。
+- `usbipd attach` 需要有一个 WSL 发行版在跑；重新 attach 后要重跑
+  `tools/raphael/usblink.sh up` 配 192.168.7.1/24。
+- 一次 SSH 里连抓 90 帧会跑满 40 秒以上，超时断链即全部丢失；应改为设备端循环写入
+  `/private/var/tmp` 后一次性 tar 拉回（脚本：`.work/burst.sh`）。
+
+## 6. 2026-11-29 追加：backboardd 重启会丢触控
+
+在本轮实验里对 `backboardd` 做过多次 `kill -9`（launchd 会重新拉起）：
+
+- 前两次（切 CPU 合成器、切回 Metal）之后触控仍可用；
+- 在 `launchctl setenv FD_MESA_DEBUG sysmem` 之后的那次重启，用户报告**触控完全失效**；
+- 随后 `launchctl unsetenv FD_MESA_DEBUG` + 再重启一次，未能当场确认恢复（USB 链路已断）。
+
+**结论（操作层面）**：`kill -9 backboardd` 不是安全的调试手段——HID/触控服务在重启后
+可能不再重新接上，且只能靠整机重启恢复。以后要改合成器行为，优先"改完再整机重启"，
+不要在用户正要用机器时反复杀 backboardd。
+
+**FD_MESA_DEBUG 实验状态**：`launchctl setenv FD_MESA_DEBUG sysmem` 返回 0，
+但效果未获评估（触控先挂掉，无法验证）。该实验仍值得做，但应改为**整机重启前**设置好，
+或在 `/System/Library/LaunchDaemons/com.apple.backboardd.plist` 的 EnvironmentVariables 里固化。
+
+**恢复手段**：长按电源 / 重启进 fastboot，重新 `fastboot boot` 即回到干净状态（触控恢复）。
+
+
+> **更正（同日）**：触控在数分钟后**自行恢复**，未重启。因此上一节「kill -9 backboardd 会丢触控」
+> 的判断不成立——那是 HID 重连的短暂窗口，不是持久损坏。kill -9 backboardd 可继续用于调试，
+> 但每次重启后要留出约 30 秒让 HID 重新接上再让用户操作。
+
+
+## 7. 2026-11-29 追加：scanout=0 把黑块大幅压下去（关键新证据）
+
+用 `tools/raphael/mkboot-raphael.sh` 在本机重新打包（只改 boot-args，内核同一个），
+镜像 `backups/boot-round8-noscanout.img`（`sweetfb_scanout=0`，其余参数与 Round 7 一字不差，
+sha256 `6ffca01e...2c21c1`），`fastboot boot` 后用户实测：
+
+> 撕裂和黑条**明显少了**，但**还有**；同时**不如之前跟手**。
+
+即：直扫放大了伪影（面板在 GPU 仍在写那块 surface 时直接读它），CPU 拷贝把它们压下去大半，
+但拷贝本身仍会读到一个「可能还在写」的源帧，所以残余仍在；代价是每帧 10 MB memcpy 导致掉帧感。
+
+### 代码里已有的正解（尚未启用）
+
+`SweetFramebuffer.cpp` 已实现 scan-out copy（0235/0240/0241），boot-arg `sweetfb_scancopy`：
+
+- `=1`：每帧拷进 3 个帧缓冲自有 buffer，面板扫这些 buffer（`fScanPanel`/`fScanQueued` 保证不写正在显示的）；
+- `=2`：**用 GPU 2D 引擎做这次拷贝**。注释给出的关键论证：blit 排队在该帧自身绘制之后，
+  「anything CoreAnimation submits later runs after it on the GPU ring, so its surface is read before it can be drawn again」
+  —— 这正是「既拿到完整帧、又不用 CPU 搬 10 MB」的方案。
+
+**但它目前开不起来**：`fScanCopy = fEarly && sc != 0`，而 `fEarly` 在 raphael 只有
+`sweetfb_scanout=1` 才能建立（`sweetfb_direct=1` 需要 SMMU bypass，raphael 是 TRANSLATE，永远不成立）；
+而 `sweetfb_scanout=1` 又会让 `zcPresent()` 里的 `scanoutPresent()` 抢先吃掉这一帧
+（`SweetFramebuffer.cpp:2817` 的 `if (text == NULL && fScanout)` 在 `:2876` 的 scancopy 分支之前）。
+
+结论：若要试 GPU-blit 拷贝，需要一个最小补丁让 `fScanCopy` 优先于直扫，例如把
+`if (text == NULL && fScanout)` 改成 `if (text == NULL && fScanout && !fScanCopy)`，
+然后用 `sweetfb_scanout=1 sweetfb_scancopy=2` 引导，看 `kern.sweet_fb` 的
+`scan_gpu=`（1 生效 / 2 退避）与 `scan_gpu_copies` 是否增长。
+
+> 风险：raphael 的 low pool 可能不存在（stats 里长期是 `pool_total=0`），
+> `sweet_lowpool_window()`/`sweet_gpu_blit_window()` 若失败会置 `fScanGpuOff`，
+> 自动退回 CPU 拷贝（即等效 scanout=0 的表现），不会比现在更糟。
+
+
+## 8. 已确认的修复：sweetfb_swapdepth=1（2026-11-29 实机验证）
+
+### 8.1 结论
+
+把 swap 深度从默认 2 改成 1，**撕裂与黑块完全消失**，这是本机型 8 轮以来第一个被用户确认的视觉修复。
+
+| 镜像 | swapdepth | latepresent | latchguard | 用户实测 |
+|---|---|---|---|---|
+| `boot-round7-0295.img`（原） | 2（默认） | 1 | 8000 | 撕裂 + 黑块 |
+| `boot-round8-noscanout.img` | —（scanout=0） | 1 | 8000 | 明显减少但仍有，不跟手 |
+| `boot-round8-depth1.img` | **1** | 1 | 8000 | **无撕裂黑块**，但不跟手 |
+| `boot-round8-depth1-fast.img` | **1** | 0 | 0 | **无撕裂黑块 + 更跟手**（当前最佳） |
+
+可用镜像：`backups/boot-round8-depth1-fast.img`（53,846,016 B，sha256 `68a54172...546a1e8a`）。
+内核与 Round 7 完全相同（`backups/kernel-round7/kernel.development.sweet`），**只是 boot-args 不同**，
+所以本修复不需要重新编译。
+
+### 8.2 为什么（代码依据）
+
+`SweetFramebuffer.cpp` 里 `swapReady()` 的语义：
+
+- depth 2（默认）：`SwapWait(N)` 在 **N-1 已 latch** 时就回答完成；
+- depth 1：`SwapWait(N)` 必须等到 **N 自己 latch**。
+
+而 0235 的注释把 depth 2 的后果写得很直白：
+
+> 「answering earlier (swapdepth 2) lets it draw into the surface on the panel (tearing)」
+
+即 depth 2 下 CoreAnimation 会立刻在**面板正在扫描的那块 surface** 上画下一帧，
+未画到的区域就是移动的黑块，扫描线位置就是接缝。depth 1 用一个在途帧的代价消除了它。
+
+### 8.3 代价与后续
+
+depth 1 每帧多等一次 latch（实测 `swap_wait_us` 约 9 ms），因此帧率上不去；
+关掉 `latepresent` / `latchguard`（它们在 depth 1 下只增加延迟）后跟手度已明显改善。
+
+**要真正拿到稳定 60 Hz，必须让 depth 2 变安全**，也就是让 CoreAnimation 不去碰正在显示的那块 surface。
+代码注释认为负责这件事的是 in-use hold（`sweet_hold()`，写 IOSurface 共享状态页 +0x18，
+该偏移来自 0099 的 iOS 16.7 结论）。而实测 depth 2 会撕裂，说明 **这个 hold 在 iOS 18 上大概率没生效**：
+唯一真正拦住 CA 的是 `SwapWait` 的阻塞。
+
+下一步（按优先级）：
+1. 从 iOS 18 的 IOSurface.framework / dyld 共享缓存里确认 in-use 计数的真实偏移与宽度，修正 `sweet_hold()`；
+2. 或改为在 latch 之后再延迟一帧才释放 hold（用 `sweetfb_latchguard` 试探到 16000 µs 之类），
+   但这只影响 release 时机，救不了 CA 提前取 buffer 的问题；
+3. 若两者都不可行，depth 1 即是该平台的正确工程折中。
+
