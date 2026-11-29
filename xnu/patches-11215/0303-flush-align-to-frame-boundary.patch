@@ -1,0 +1,84 @@
+From: yysbhub <yysbhub@users.noreply.github.com>
+Subject: [PATCH] fb: optionally program the scan-out flush at the panel frame boundary (0303)
+
+0302 showed that the flush cadence, not the amount sent, is what matters: capping the rate
+to 45 Hz brought the desktop seam back even though it lowers link load. At 60 Hz the flush
+happens to share the panel's phase and lands at the frame boundary, which is why the desktop
+is clean; during transitions the phase slips and updates land mid-scan.
+
+Add sweetfb_flushalign=1 (default off): if the flush would land outside the 1.5 ms window
+after a boundary, re-arm the swap timer for the next boundary and leave the pending frame
+untouched. At most two deferrals, so a bad phase costs two frames instead of stalling.
+
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 91c0569..148c76b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -545,6 +545,8 @@ public:
+ 	uint64_t      fDsiBusy, fDsiSamples;    /* 0301: vsync samples that found the DSI link pushing a frame */
+ 	uint32_t      fScanRateHz;      /* 0302: sweetfb_scanrate, 0 = show every frame */
+ 	uint64_t      fLastShowAbs;     /* 0302: when the last frame was handed to the pipe */
++	bool          fFlushAlign;      /* 0303: sweetfb_flushalign, program the flush at the frame boundary */
++	uint32_t      fAlignDefer;      /* 0303: consecutive deferrals, bounded so a bad phase cannot spin */
+ 	uint64_t      fPendAbs;         /* 0229: when it arrived */
+ 	int           gpuGateOpen(uint64_t now);   /* 0279: 1 open, 0 still drawing, 2 GPU never finished */
+ 	uint32_t      fSwapDepth;       /* sweetfb_swapdepth: 1 = SwapWait(N) waits until N latched, 2 (default) = until N-1 latched */
+@@ -1041,6 +1043,19 @@ AppleCLCD::start(IOService *provider)
+ 						IOLog("SWEET FB: scan-out limited to %u Hz (sweetfb_scanrate)\n", fScanRateHz);
+ 					}
+ 				}
++				{
++					/*
++					 * 0303: opt-in. 0302 showed that changing the flush cadence makes tearing worse --
++					 * 45 Hz brought the desktop seam back -- so what matters is where in the panel's own
++					 * frame the flush lands, not how much is sent.
++					 */
++					int flushAlign = 0;
++					PE_parse_boot_argn("sweetfb_flushalign", &flushAlign, sizeof(flushAlign));
++					fFlushAlign = flushAlign != 0;
++					if (fFlushAlign) {
++						IOLog("SWEET FB: flush aligned to the panel frame boundary (sweetfb_flushalign=1)\n");
++					}
++				}
+ 				if (fScanCopy) {
+ 					IOLog("SWEET FB: scan-out copy on (0235): frames are copied to three framebuffer-owned buffers, a swap is complete when copied\n");
+ 				}
+@@ -1525,6 +1540,37 @@ AppleCLCD::swapFired(OSObject *owner, IOTimerEventSource *)
+ 				return;
+ 			}
+ 		}
++		if (fb->fFlushAlign && fb->fPhaseAbs != 0 && fb->fPeriodAbs != 0 && fb->fAlignDefer < 2) {
++			/*
++			 * 0303: program the CTL flush just after a panel frame boundary, not in the middle of one.
++			 * fPhaseAbs is the vsync phase learned from the latch observations (0216/0217). If we are
++			 * past the 1.5 ms window that follows a boundary, re-arm the swap timer for the next one and
++			 * leave fPending/fDirty alone; the timer fires again there. At most two deferrals, so a wrong
++			 * phase can only cost two frames instead of freezing the frame.
++			 */
++			const uint64_t nowA = mach_absolute_time();
++			const uint64_t per = fb->fPeriodAbs;
++			uint64_t next = fb->fPhaseAbs;
++			if (next < nowA) {
++				next += ((nowA - next) / per + 1) * per;
++			}
++			const uint64_t toNext = next - nowA;
++			uint64_t win;
++			nanoseconds_to_absolutetime(1500000, &win);
++			if (toNext > win) {
++				uint64_t ns;
++				absolutetime_to_nanoseconds(toNext, &ns);
++				uint32_t us = (uint32_t)(ns / 1000) + 80;
++				if (us > 20000) {
++					us = 20000;
++				}
++				fb->fAlignDefer++;
++				IOLockUnlock(fb->fLock);
++				fb->fSwapTimer->setTimeoutUS(us);
++				return;
++			}
++		}
++		fb->fAlignDefer = 0;
+ 		memcpy(fb->fEarlyRec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+ 		fb->fDirty = false;
+ 		memcpy(taken, fb->fPendHold, sizeof(taken));
