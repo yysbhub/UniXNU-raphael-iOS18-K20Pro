@@ -248,13 +248,26 @@ hakios_image_file(const char *dir, const char *name, uint64_t *size, __unused in
 {
 	const uint8_t *data = NULL;
 	hakios_wifi_firmware_lookups++;
-	if (dir == NULL || name == NULL || size == NULL || strcmp(dir, "fw") != 0 ||
-	    strlen(name) >= sizeof(hakios_fw_cache[0].name)) {
+	/*
+	 * 0305: ath10k asks for its board data by Linux path -- "ath10k/WCN3990/hw1.0/" plus the file
+	 * name -- so a flat "fw" directory refused every one of them and the driver gave up with -2,
+	 * shutting the whole radio down after the DSP had come up. Accept any such sub-directory and
+	 * read it below /usr/local/share/firmware/wifi/.
+	 */
+	if (dir == NULL || name == NULL || size == NULL ||
+	    strlen(dir) + strlen(name) + 2 >= sizeof(hakios_fw_cache[0].name)) {
 		return NULL;
+	}
+	/* "fw" is the glue's own flat directory; anything else is a driver path below it. */
+	char full[sizeof(hakios_fw_cache[0].name)];
+	if (!strcmp(dir, "fw")) {
+		strlcpy(full, name, sizeof(full));
+	} else {
+		snprintf(full, sizeof(full), "%s/%s", dir, name);
 	}
 	lck_mtx_lock(&hakios_fw_lock);
 	for (unsigned i = 0; i < hakios_fw_cached; i++) {
-		if (!strcmp(hakios_fw_cache[i].name, name)) {
+		if (!strcmp(hakios_fw_cache[i].name, full)) {
 			*size = hakios_fw_cache[i].size;
 			data = hakios_fw_cache[i].data;
 			break;
@@ -262,9 +275,9 @@ hakios_image_file(const char *dir, const char *name, uint64_t *size, __unused in
 	}
 	if (data == NULL && hakios_fw_cached < HAKIOS_WIFI_FW_CACHE) {
 		uint64_t read_size = 0;
-		data = hakios_fw_read(name, &read_size);
+		data = hakios_fw_read(full, &read_size);
 		if (data) {
-			strlcpy(hakios_fw_cache[hakios_fw_cached].name, name,
+			strlcpy(hakios_fw_cache[hakios_fw_cached].name, full,
 			    sizeof(hakios_fw_cache[0].name));
 			hakios_fw_cache[hakios_fw_cached].data = data;
 			hakios_fw_cache[hakios_fw_cached].size = read_size;
