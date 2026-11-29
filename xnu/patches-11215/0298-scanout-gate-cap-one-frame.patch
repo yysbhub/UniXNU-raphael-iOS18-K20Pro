@@ -1,0 +1,30 @@
+From: yysbhub <yysbhub@users.noreply.github.com>
+Subject: [PATCH] fb: cap the GPU gate at 1.25 frames instead of 50 ms (0298)
+
+gpuGateOpen() waited 50 ms (three frames at 60 Hz) for the swap's GPU fence before
+dropping the frame. During a transition -- lock screen to desktop, first launch of an
+app -- the GPU is busy for longer than a frame, so several frames in a row each stalled
+the present loop for the full 50 ms before being dropped, turning a short animation into
+stop-and-go that the eye reads as tearing. A frame whose work is not done after 1.25
+frames has missed its vsync anyway; drop it then and keep the loop moving.
+
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 99dc95b..33821cd 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1356,7 +1356,13 @@ AppleCLCD::gpuGateOpen(uint64_t now)
+ 		return 1;
+ 	}
+ 	uint64_t cap;
+-	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &cap);
++	/*
++	 * 0298: cap the wait at one and a quarter frames, not 50 ms (three frames at 60 Hz). A frame whose
++	 * GPU work is not done by then has missed its vsync anyway, and every abandoned frame used to
++	 * stall the present loop for 50 ms: during a transition (lock screen to desktop, first app launch)
++	 * several such frames in a row turned a 300 ms animation into a stop-and-go that reads as tearing.
++	 */
++	nanoseconds_to_absolutetime((uint64_t)fVsyncUS * 1250, &cap);
+ 	if (now - fPendAbs > cap) {
+ 		/*
+ 		 * 0279: the GPU never finished the work submitted before this swap. Returning "open"
