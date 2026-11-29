@@ -1,0 +1,109 @@
+From: yysbhub <yysbhub@users.noreply.github.com>
+Subject: [PATCH] gpu+fb: gate presentation on the CP ring position the swap arrived at (0299)
+
+gpuGateOpen() trusted the seqno fence alone, which only covers work submitted before the
+swap. During transitions (lock screen to desktop, first app launch) the compositor's work
+for a frame can still be queued or in flight, so a frame was handed to the panel while the
+GPU was still writing it -- the few frames of tearing that survive swapdepth=1.
+
+Snapshot the CP ring write position when the swap arrives and require the read pointer to
+have passed it before presenting. RPTR and ring_wptr are dword indices modulo RING_SIZE/4,
+so the signed difference covers the wrap. If the gate blocks continuously for two seconds
+it disables itself for the rest of the boot rather than risk freezing the UI.
+
+---
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+index c319c78..b7327b4 100644
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -3797,6 +3797,26 @@ sweet_gpu_fence_done(uint32_t fence)
+ 	return (int32_t)(v - fence) >= 0;
+ }
+ 
++/*
++ * 0299: the ring position a swap arrived at, and whether the CP has consumed up to it. RPTR and
++ * ring_wptr are dword indices modulo RING_SIZE / 4, so the signed difference covers the wrap. The
++ * seqno fence can only speak for what had been submitted; this says the GPU actually read it.
++ */
++uint32_t
++sweet_gpu_ring_pos(void)
++{
++	return ring_wptr;
++}
++
++bool
++sweet_gpu_ring_passed(uint32_t pos)
++{
++	if (!a630_dev.ready || !cp_memory) {
++		return true;
++	}
++	return (int32_t)(gpu_r(A6XX_CP_RB_RPTR) - pos) >= 0;
++}
++
+ /*
+  * Read-only state dump (docs/GPU_KERNEL.md, SWEET_GPU_SEL_DEBUG). GMU, gpucc and SMMU words are always read
+  * (CX is up); the GPU core is only read when the GX GDSC and the gfx3d clock are on, so a collapsed GX
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 99dc95b..773b559 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -57,6 +57,8 @@ extern "C" uint32_t sweet_gpu_fence_snapshot(void);     /* bsd/dev/sweet_a630.c
+ extern "C" bool sweet_gpu_blit_window(uint64_t pa, uint64_t size);      /* bsd/dev/sweet_a630.c (0240) */
+ extern "C" uint32_t sweet_gpu_blit(uint64_t src_pa, uint32_t src_pitch, uint64_t dst_pa, uint32_t dst_pitch, uint32_t w, uint32_t h);
+ extern "C" bool sweet_gpu_fence_passed(uint32_t fence);                    /* bsd/dev/sweet_fb.c: sysctl kern.sweet_fb_hud (patch 0213) */
++extern "C" uint32_t sweet_gpu_ring_pos(void);              /* bsd/dev/sweet_a630.c (0299) */
++extern "C" bool sweet_gpu_ring_passed(uint32_t pos);
+ 
+ /*
+  * 0228: per-frame trace for frame pacing (sysctl kern.sweet_fb_trace). One record per swap id (ring of 128, index id & 127):
+@@ -536,6 +538,9 @@ public:
+ 	bool          fSwapSync;
+ 	uint32_t      fSwapNewest, fSwapScanID, fSwapPrevScan, fSwapDone, fCurSwapID;
+ 	uint32_t      fPendFence;       /* 0229: newest GPU fence submitted when the pending swap arrived */
++	uint32_t      fPendRing;        /* 0299: CP ring write position when the pending swap arrived */
++	uint64_t      fRingGateT0;      /* 0299: first time the ring gate blocked (0 = not blocking) */
++	bool          fRingGateOff;     /* 0299: the ring never drained; gate disabled for this boot */
+ 	uint64_t      fPendAbs;         /* 0229: when it arrived */
+ 	int           gpuGateOpen(uint64_t now);   /* 0279: 1 open, 0 still drawing, 2 GPU never finished */
+ 	uint32_t      fSwapDepth;       /* sweetfb_swapdepth: 1 = SwapWait(N) waits until N latched, 2 (default) = until N-1 latched */
+@@ -1352,7 +1357,31 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ int
+ AppleCLCD::gpuGateOpen(uint64_t now)
+ {
+-	if (sweet_gpu_fence_passed(fPendFence)) {
++	/*
++	 * 0299: the seqno fence only speaks for what had been submitted when the swap arrived; the
++	 * compositor's work for this frame may still be queued or in flight. The CP ring read pointer says
++	 * whether the GPU consumed everything submitted up to that point, so require both. A gate that
++	 * never opens would freeze the UI, so it disables itself for this boot after 2 s of blocking.
++	 */
++	const bool fenceOk = sweet_gpu_fence_passed(fPendFence);
++	bool ringOk = true;
++	if (!fRingGateOff) {
++		ringOk = sweet_gpu_ring_passed(fPendRing);
++		if (!ringOk) {
++			uint64_t twoSec;
++			nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &twoSec);
++			if (fRingGateT0 == 0) {
++				fRingGateT0 = now;
++			} else if (now - fRingGateT0 > twoSec) {
++				fRingGateOff = true;
++				ringOk = true;
++				IOLog("SWEET FB: ring gate off for this boot: the CP ring did not drain for 2 s\n");
++			}
++		} else {
++			fRingGateT0 = 0;
++		}
++	}
++	if (fenceOk && ringOk) {
+ 		return 1;
+ 	}
+ 	uint64_t cap;
+@@ -1687,6 +1716,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	IOLockLock(fLock);
+ 	fSt.swaps++;
+ 	fPendFence = sweet_gpu_fence_snapshot();
++	fPendRing = sweet_gpu_ring_pos();       /* 0299 */
+ 	fPendAbs = mach_absolute_time();
+ 	__atomic_store_n(&fSwapNewest, get32(rec, 0x50), __ATOMIC_RELEASE);
+ 	{
