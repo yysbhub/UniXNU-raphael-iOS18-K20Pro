@@ -114,7 +114,7 @@ struct apple80211_channels_info {
 	uint8_t unknown_3[3600];
 } __attribute__((packed));
 
-/* SCAN_REQ (10): 5456 bytes */
+/* SCAN_REQ (10): 5528 bytes on iOS 18 (5456 on iOS 16.5; +72 trailing bytes) */
 struct apple80211_scan_request {
 	uint32_t version, bss_type;
 	uint8_t bssid[6], unused_0[2];
@@ -131,6 +131,7 @@ struct apple80211_scan_request {
 	uint32_t name_count;                    /* networks asked for by name, each in 56 bytes */
 	uint8_t names[10][56];
 	uint32_t short_ssid, unused_3;
+	uint8_t extra_ios18[72];
 };
 
 struct apple80211_ssid {
@@ -145,10 +146,10 @@ struct apple80211_scan_multiple_request {
 	uint8_t bssids[16][6];
 	uint32_t scan_type, phy_mode, dwell_ms, rest_ms, channel_count;
 	struct apple80211_channel channels[400];
-	uint16_t unused;
+	uint8_t unused[20];
 } __attribute__((packed));
 
-/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes */
+/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 2264 bytes on iOS 18 (elements grew to 2048 + 76 trailing bytes) */
 struct apple80211_scan_result {
 	uint32_t version;
 	struct apple80211_channel channel;
@@ -162,20 +163,22 @@ struct apple80211_scan_result {
 	uint32_t age_ms;
 	uint8_t flags, unused_2;
 	uint16_t elements_length;               /* comes in as the room there is */
-	uint8_t elements[1024];
+	uint8_t elements[2048];
+	uint8_t extra_ios18[76];
 };
 
-/* ASSOCIATE (20): 592 bytes; of what follows the key (the RSN element wifid built, flags) nothing is used */
+/* ASSOCIATE (20): 900 bytes on iOS 18; of what follows the key (the RSN element wifid built, flags) nothing is used */
 struct apple80211_assoc {
 	uint32_t version;
-	uint16_t mode, auth_lower, auth_upper, unused_0;
+	uint16_t mode, unused_0;
+	uint32_t auth_lower, auth_upper;
 	uint32_t ssid_length;
 	uint8_t ssid[32];
 	uint8_t bssid[6], unused_1[2];
 	uint32_t key_version, key_length, key_cipher;   /* cipher 10: a passphrase as typed; 6: the key (from 64 hex digits) */
 	uint16_t key_flags, key_index;
 	uint8_t key[64];
-	uint8_t rest[0x250 - 0x88];
+	uint8_t rest[0x384 - 0x8c];
 };
 
 #define CIPHER_PMK              6
@@ -193,22 +196,27 @@ struct apple80211_link_changed {
 	uint8_t unused_3[4];
 };
 
-_Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
-    "the association request as iOS 16.5 has it");
+_Static_assert(sizeof(struct apple80211_assoc) == 900 && offsetof(struct apple80211_assoc, auth_lower) == 0x08 &&
+    offsetof(struct apple80211_assoc, auth_upper) == 0x0c && offsetof(struct apple80211_assoc, ssid_length) == 0x10 &&
+    offsetof(struct apple80211_assoc, bssid) == 0x34 && offsetof(struct apple80211_assoc, key_version) == 0x3c &&
+    offsetof(struct apple80211_assoc, key) == 0x4c,
+    "the association request as iOS 18 has it");
 _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
     "the link event as iOS 16.5 reads it");
 _Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as iOS 16.5 has it");
 _Static_assert(sizeof(struct apple80211_channels_info) == 10016 && offsetof(struct apple80211_channels_info, number) == 0x32e &&
     offsetof(struct apple80211_channels_info, flags) == 0x12d0, "the channels' description as iOS 16.5 has it");
-_Static_assert(sizeof(struct apple80211_scan_request) == 5456 && offsetof(struct apple80211_scan_request, channels) == 0x48 &&
-    offsetof(struct apple80211_scan_request, flags) == 0x1308 && offsetof(struct apple80211_scan_request, names) == 0x1318,
-    "the scan request as iOS 16.5 has it");
-_Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
-    offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c,
-    "a scan's result as iOS 16.5 has it");
+_Static_assert(sizeof(struct apple80211_scan_request) == 5528 && offsetof(struct apple80211_scan_request, channels) == 0x48 &&
+    offsetof(struct apple80211_scan_request, flags) == 0x1308 && offsetof(struct apple80211_scan_request, names) == 0x1318 &&
+    offsetof(struct apple80211_scan_request, short_ssid) == 0x1548,
+    "the scan request as iOS 18 has it");
+_Static_assert(sizeof(struct apple80211_scan_result) == 2264 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
+    offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c &&
+    offsetof(struct apple80211_scan_result, extra_ios18) == 0x88c,
+    "a scan's result as iOS 18 has it");
 _Static_assert(sizeof(struct apple80211_ssid) == 40 && offsetof(struct apple80211_scan_multiple_request, bssid_count) == 0x19c &&
-    offsetof(struct apple80211_scan_multiple_request, channels) == 0x214 && sizeof(struct apple80211_scan_multiple_request) == 5334,
-    "SCAN_REQ_MULTIPLE layout as Apple80211 defines it");
+    offsetof(struct apple80211_scan_multiple_request, channels) == 0x214 && sizeof(struct apple80211_scan_multiple_request) == 5352,
+    "SCAN_REQ_MULTIPLE layout as iOS 18 Apple80211 defines it");
 
 /* Apple80211's events (APPLE80211_M_...) */
 enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
@@ -228,7 +236,7 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
-static uint16_t auth_lower, auth_upper;
+static uint32_t auth_lower, auth_upper;
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -279,8 +287,8 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	if (result == NULL) {
 		return ENOMEM;
 	}
-	if (request->req_len >= sizeof(*result) && copyin(request->req_data, result, offsetof(struct apple80211_scan_result,
-	    elements)) == 0 && result->elements_length < room) {
+	if (request->req_len >= offsetof(struct apple80211_scan_result, elements) && copyin(request->req_data, result,
+	    offsetof(struct apple80211_scan_result, elements)) == 0 && result->elements_length < room) {
 		room = result->elements_length;
 	}
 	bzero(result, sizeof(*result));
@@ -335,7 +343,7 @@ get(struct apple80211req *request)
 		 * short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and builds no join
 		 * for a WPA2 network ("Unable to join").
 		 */
-		uint8_t bits[13] = { 0 };
+		uint8_t bits[19] = { 0 };
 		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
@@ -505,15 +513,15 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	unsigned unknown = 0;
 	int error;
 
-	if (request->req_len != sizeof(*asked)) {
+	if (request->req_len < offsetof(struct apple80211_scan_request, extra_ios18) || request->req_len > sizeof(*asked)) {
 		return EINVAL;
 	}
 	if (!hakios_sta_present()) {
 		return EBUSY;                   /* (the radio is still being brought up: the framework tries again) */
 	}
-	asked = kalloc_data(sizeof(*asked), Z_WAITOK);
+	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
+	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, request->req_len)) != 0) {
 		error = asked == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
@@ -562,15 +570,15 @@ set_scan_multiple(const struct apple80211req *request, char *said, size_t said_s
 	unsigned unknown = 0;
 	int error;
 
-	if (request->req_len != sizeof(*asked)) {
+	if (request->req_len < offsetof(struct apple80211_scan_multiple_request, unused) + 2 || request->req_len > sizeof(*asked)) {
 		return EINVAL;
 	}
 	if (!hakios_sta_present()) {
 		return EBUSY;
 	}
-	asked = kalloc_data(sizeof(*asked), Z_WAITOK);
+	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
+	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, request->req_len)) != 0) {
 		error = asked == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
@@ -707,8 +715,8 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 			return request->req_len < sizeof(asked) ? EINVAL : error;
 		}
 		lck_mtx_lock(&apple80211_lock);
-		auth_lower = (uint16_t)asked.lower;
-		auth_upper = (uint16_t)asked.upper;
+		auth_lower = asked.lower;
+		auth_upper = asked.upper;
 		lck_mtx_unlock(&apple80211_lock);
 		snprintf(said, said_size, " (authentication %#x/%#x)", asked.lower, asked.upper);
 		return 0;
@@ -758,10 +766,21 @@ void
 hakios_apple80211_event(enum hakios_sta_event event, int status)
 {
 	static unsigned said;
+	static bool driver_available_posted;
 
 	if (event == HAKIOS_STA_POWER && status == 1) {
-		struct apple80211_driver_available_data available = { .event = EVENT_DRIVER_AVAILABLE, .available = 1 };
-		post(EVENT_DRIVER_AVAILABLE, &available, sizeof(available));
+		bool notify = false;
+
+		lck_mtx_lock(&apple80211_lock);
+		if (!driver_available_posted) {
+			driver_available_posted = true;
+			notify = true;
+		}
+		lck_mtx_unlock(&apple80211_lock);
+		if (notify) {
+			struct apple80211_driver_available_data available = { .event = EVENT_DRIVER_AVAILABLE, .available = 1 };
+			post(EVENT_DRIVER_AVAILABLE, &available, sizeof(available));
+		}
 	}
 	if (said < 200) {
 		said++;
