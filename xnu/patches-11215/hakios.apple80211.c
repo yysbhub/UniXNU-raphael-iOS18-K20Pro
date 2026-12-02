@@ -877,6 +877,7 @@ errno_t
 hakios_apple80211_ioctl(u_long command, void *data)
 {
 	static unsigned said;
+	static unsigned cur_err_said;
 	struct apple80211req *request = data;
 	char who[32] = "?", what[200] = "";
 	bool is_set = command == SIOCSA80211;
@@ -888,8 +889,14 @@ hakios_apple80211_ioctl(u_long command, void *data)
 	proc_selfname(who, sizeof(who));
 	error = is_set ? set(request, what, sizeof(what)) : get(request);
 	note(request, is_set, error);
-	/* (a request that is repeated for ever is said a few hundred times) */
-	if (said < 800) {
+	if (request->req_type == 103 && !is_set && error == ENXIO) {
+		if (cur_err_said >= 10) {
+			return error;
+		}
+		cur_err_said++;
+	}
+	/* (a request that is repeated for ever is said a couple thousand times) */
+	if (said < 2000) {
 		said++;
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==

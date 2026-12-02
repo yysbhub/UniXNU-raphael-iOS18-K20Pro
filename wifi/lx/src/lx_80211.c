@@ -742,19 +742,38 @@ management(struct lx_radio *radio, uint8_t *frame, unsigned kind)
 	return (frame + 24);
 }
 
-/* An Ethernet frame, through the driver's data path: the firmware makes 802.11 of it, and ciphers it once there is a key. */
+/* An Ethernet frame, through the driver's data path: the firmware makes 802.11 of it (or we wrap it in 802.11+LLC/SNAP when offload is off), and ciphers it once there is a key. */
 static bool
 ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 {
 	struct sk_buff *skb;
 	uint8_t *bytes;
 
-	if (radio->vif == NULL || radio->sta == NULL || (skb = frame_new(radio, length, &bytes)) == NULL) {
+	if (radio->vif == NULL || radio->sta == NULL) {
 		radio->sent_lost++;
 		return (false);
 	}
-	memcpy(bytes, frame, length);
-	IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
+	if (radio->vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED) {
+		if ((skb = frame_new(radio, length, &bytes)) == NULL) {
+			radio->sent_lost++;
+			return (false);
+		}
+		memcpy(bytes, frame, length);
+		IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
+	} else {
+		if (length < 14 || (skb = frame_new(radio, length + 18, &bytes)) == NULL) {
+			radio->sent_lost++;
+			return (false);
+		}
+		bzero(bytes, 24);
+		bytes[0] = 0x08;	/* Data, to-DS; protected bit set once pairwise key is installed */
+		bytes[1] = (uint8_t)(0x01 | (radio->pairwise_key != NULL ? 0x40 : 0x00));
+		memcpy(bytes + 4, radio->target.address, ETH_ALEN);
+		memcpy(bytes + 10, frame + 6, ETH_ALEN);
+		memcpy(bytes + 16, frame, ETH_ALEN);
+		memcpy(bytes + 24, "\xaa\xaa\x03\x00\x00\x00", 6);
+		memcpy(bytes + 30, frame + 12, length - 12);
+	}
 	IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
 	radio->sent++;
 	frame_send(radio, skb);
@@ -1365,33 +1384,80 @@ station_abilities(struct lx_radio *radio, const uint8_t *elements, unsigned leng
  * offers: CCMP between the two, its cipher for the group, a passphrase's key), our HT and VHT
  * capabilities if it has them, and WMM. Returns their length.
  */
+static void
+log_ie_hex(const char *label, const uint8_t *ie, unsigned max_bytes)
+{
+	char hex[3 * 48 + 1];
+	unsigned n;
+
+	if (ie == NULL) {
+		lx_tell("%s: none\n", label);
+		return;
+	}
+	n = (unsigned)ie[1] + 2;
+	if (n > max_bytes) n = max_bytes;
+	if (n > 48) n = 48;
+	for (unsigned i = 0; i < n; i++) {
+		static const char digits[] = "0123456789abcdef";
+		hex[3 * i] = digits[ie[i] >> 4];
+		hex[3 * i + 1] = digits[ie[i] & 15];
+		hex[3 * i + 2] = ' ';
+	}
+	hex[3 * n] = 0;
+	lx_tell("%s (%u bytes): %s\n", label, (unsigned)ie[1] + 2, hex);
+}
+
 static unsigned
 request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
 {
 	const struct lx_target *target = &radio->target;
 	struct linuxkpi_ieee80211_channel *channel = radio->channel->def.chan;
 	struct ieee80211_supported_band *band = radio->wiphy->bands[channel->band];
+	const uint8_t *ap_rates = element(target->elements, target->elements_length, 1);
+	const uint8_t *ap_ext = element(target->elements, target->elements_length, 50);
 	uint8_t *at = out;
 	int count = band->n_bitrates;
+	uint8_t rates[24];
+	unsigned rcount = 0;
+
+	log_ie_hex("lx: AP IE 1 (Supported Rates)", ap_rates, 20);
+	log_ie_hex("lx: AP IE 50 (Ext Rates)", ap_ext, 20);
+	lx_tell("lx: channel max_power=%d dBm\n", channel->max_power);
 
 	*at++ = 0;
 	*at++ = radio->want_length;
 	memcpy(at, radio->want, radio->want_length);
 	at += radio->want_length;
+	for (int r = 0; r < count && rcount < sizeof(rates); r++) {
+		rates[rcount++] = (uint8_t)(band->bitrates[r].bitrate / 5 | (radio->vif->bss_conf.basic_rates & 1u << r ? 0x80 : 0));
+	}
+	for (int k = 0; k < 2; k++) {
+		const uint8_t *ie = k == 0 ? ap_rates : ap_ext;
+		for (unsigned i = 0; ie != NULL && i < ie[1] && rcount < sizeof(rates); i++) {
+			uint8_t sel = ie[2 + i];
+			if ((sel == 0xff && band->ht_cap.ht_supported) || (sel == 0xfe && band->vht_cap.vht_supported)) {
+				bool seen = false;
+				for (unsigned j = 0; j < rcount; j++) {
+					if (rates[j] == sel) { seen = true; break; }
+				}
+				if (!seen) rates[rcount++] = sel;
+			}
+		}
+	}
 	*at++ = 1;
-	*at++ = (uint8_t)(count < 8 ? count : 8);
-	for (int r = 0; r < count; r++) {
+	*at++ = (uint8_t)(rcount < 8 ? rcount : 8);
+	for (unsigned r = 0; r < rcount; r++) {
 		if (r == 8) {
 			*at++ = 50;
-			*at++ = (uint8_t)(count - 8);
+			*at++ = (uint8_t)(rcount - 8);
 		}
-		*at++ = (uint8_t)(band->bitrates[r].bitrate / 5 | (radio->vif->bss_conf.basic_rates & 1u << r ? 0x80 : 0));
+		*at++ = rates[r];
 	}
 	if (target->capability & 0x0100) {	/* spectrum management: the power we can send with, the channels we have */
 		*at++ = 33;
 		*at++ = 2;
 		*at++ = 0;
-		*at++ = (uint8_t)channel->max_power;
+		*at++ = (uint8_t)(channel->max_power > 0 ? channel->max_power : 20);
 		*at++ = 36;
 		*at++ = 2;
 		*at++ = (uint8_t)channel_of(channel->center_freq);
@@ -1962,6 +2028,18 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	    ANSWER_ASSOCIATED ? "THE ACCESS POINT ACCEPTS" : answer == ANSWER_NONE ? "NO ANSWER from the access point to three "
 	    "requests" : "THE ACCESS POINT REFUSES", radio->answer_status, radio->aid, radio->answer_length);
 	if (answer != ANSWER_ASSOCIATED) {
+		if (radio->answer_length > 0) {
+			char hex[3 * 48 + 1];
+			unsigned n = radio->answer_length < 48 ? radio->answer_length : 48;
+			for (unsigned i = 0; i < n; i++) {
+				static const char digits[] = "0123456789abcdef";
+				hex[3 * i] = digits[radio->answer_elements[i] >> 4];
+				hex[3 * i + 1] = digits[radio->answer_elements[i] & 15];
+				hex[3 * i + 2] = ' ';
+			}
+			hex[3 * n] = 0;
+			lx_tell("lx: AP assoc answer elements (first %u of %u): %s\n", n, radio->answer_length, hex);
+		}
 		error = answer == ANSWER_NONE ? ETIMEDOUT : ECONNREFUSED;
 		goto out;
 	}
@@ -2011,7 +2089,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	 * Some access points wait for the station before they begin the four-way handshake. An
 	 * EAPOL-Start says "we are here": version 1, type 1 (Start), no body.
 	 */
-	if (lx_os_option("wifi_no_eapol_start") == 0) {
+	if (radio->handshake == LX_WPA_NOTHING && lx_os_option("wifi_no_eapol_start") == 0) {
 		lx_tell("lx: sending EAPOL-Start (sent %u, lost %u)\n", radio->sent, radio->sent_lost);
 		eapol_start(radio);
 		lx_tell("lx: EAPOL-Start send returned (sent %u, lost %u)\n", radio->sent, radio->sent_lost);
@@ -2190,6 +2268,13 @@ boundary_scan(const struct hakios_sta_scan *what)
 	}
 	if ((error = station_up(radio)) != 0) {
 		return (error);
+	}
+	if (radio->joined && lx_os_option("wifi_scan_joined") == 0) {
+		static unsigned skipped;
+		if (skipped++ < 12) {
+			lx_tell("lx: scan skipped while joined (returning %u cached networks)\n", radio->heard_count);
+		}
+		return (0);
 	}
 	began = lx_os_nanoseconds();
 	error = station_scan(radio, what->ssid, what->ssid_length <= sizeof(what->ssid) ? what->ssid_length : 0, what->passive, what);

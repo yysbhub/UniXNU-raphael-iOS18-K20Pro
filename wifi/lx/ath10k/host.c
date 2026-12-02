@@ -235,7 +235,7 @@ extern void ath10k_snoc_host_unregister(void);
 int lx_prepare(void) { return lx_pool_init(); }
 int lx_start(void)
 {
-	ath10k_frame_mode = ATH10K_HW_TXRX_ETHERNET;
+	ath10k_frame_mode = lx_os_option("wifi_native_tx") ? ATH10K_HW_TXRX_NATIVE_WIFI : ATH10K_HW_TXRX_ETHERNET;
 	int error = lx_base_init();
 	if (!error) error = lx_pool_init();
 	if (!error && !poller.queue && !(poller.queue = alloc_ordered_workqueue("ath10k-napi", 0))) error = ENOMEM;
