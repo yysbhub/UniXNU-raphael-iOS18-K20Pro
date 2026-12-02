@@ -885,6 +885,9 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 	if (radio->sae && ieee80211_is_robust_mgmt_frame(skb) &&
 	    lx_wpa_mgmt(&radio->wpa, f, length, !!(IEEE80211_SKB_RXCB(skb)->flag & RX_FLAG_DECRYPTED))) return;
 	if (f[0] == 0xb0 && length >= 30) {		/* authentication: algorithm, step (2: the answer), status */
+		if (radio->reached >= IEEE80211_STA_AUTH) {
+			return;
+		}
 		if (radio->sae) {
 			if (f[24] != 3 || f[25] || length - 26 > sizeof(radio->auth_frame)) return;
 			lx_os_lock();
