@@ -8,8 +8,8 @@ in bsd/kern/bsd_init.c (inert unless raphael_cam=1).
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -126,6 +126,7 @@ bsd/dev/hakios.net.c			standard
- bsd/dev/hakios.sta.c			standard
+@@ -126,6 +126,7 @@ bsd/dev/hakios.net.c		standard
+ bsd/dev/hakios.sta.c		standard
  bsd/dev/hakios.apple80211.c		standard
  bsd/dev/hakios.wifi_shim.c		standard
 +bsd/dev/raphael_cam.c			standard
@@ -19,14 +19,14 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -143,6 +143,7 @@
+@@ -148,5 +148,6 @@
  #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
  #include <sys/hakios.input.h>           /* for hakios_wifi_init() */
 +#include <sys/raphael_cam.h>            /* for raphael_cam_init() */
  #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
  #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
  #include <netinet/flow_divert.h>        /* flow_divert_init() */
-@@ -1049,6 +1050,7 @@ bsd_init(void)
+@@ -1052,6 +1053,7 @@ bsd_init(void)
  		bsd_init_kprintf("calling devfs_kernel_mount\n");
  		devfs_kernel_mount(mounthere);
  		hakios_wifi_init();             /* boot-arg wifi=1: the phone's Wi-Fi (bsd/dev/hakios.wifi.c) */
