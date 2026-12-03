@@ -41,7 +41,6 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-extern int sweet_smmu_map_sid(unsigned sid);
 extern void IOSleep(unsigned int milliseconds);
 extern void IODelay(unsigned int microseconds);
 
@@ -49,6 +48,8 @@ extern void IODelay(unsigned int microseconds);
 #define CAM_CMD_DB_SIZE         0x20000UL
 #define CAM_RSC_DRV2_PA         0x18220000UL
 #define CAM_RSC_SIZE            0x10000UL
+#define CAM_SMMU_PA             0x15000000UL
+#define CAM_SMMU_SIZE           0x100000UL
 #define CAM_GCC_PA              0x00100000UL
 #define CAM_GCC_SIZE            0x10000UL
 #define CAM_CC_PA               0x0ad00000UL
@@ -132,6 +133,7 @@ extern void IODelay(unsigned int microseconds);
 #define VFE_BUS_WM0_STATUS1     0x2204u
 #define VFE_BUS_WM0_CFG         0x2208u
 #define VFE_BUS_WM0_IMAGE_ADDR  0x2214u
+#define VFE_BUS_WM0_IMAGE_ADDR_OFF 0x2218u
 #define VFE_BUS_WM0_BUF_WIDTH_CFG 0x221cu
 #define VFE_BUS_WM0_BUF_HEIGHT_CFG 0x2220u
 #define VFE_BUS_WM0_PACKER_CFG  0x2224u
@@ -886,6 +888,147 @@ SYSCTL_PROC(_kern, OID_AUTO, raphael_cam_frame,
     CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, raphael_cam_frame_sysctl, "S",
     "Raphael camera captured frame: 16-byte RCAM header + raw payload");
 
+static void __attribute__((noinline))
+cam_wr64(vm_offset_t addr, uint64_t v)
+{
+	__asm__ volatile ("str %0, [%1]\n\tdsb sy" : : "r" (v), "r" (addr) : "memory");
+}
+
+static bool
+cam_smmu_map_ife(uint64_t pa, vm_size_t len, uint32_t *iova_out,
+    vm_offset_t *smmu_out, uint32_t *cb_off_out)
+{
+	vm_offset_t smmu = ml_io_map(CAM_SMMU_PA, CAM_SMMU_SIZE);
+	if (smmu == 0) {
+		printf("CAM: SMMU map failed\n");
+		return false;
+	}
+
+	uint32_t id0 = cam_rd(smmu + 0x20u);
+	uint32_t id1 = cam_rd(smmu + 0x24u);
+	unsigned pgshift = (id1 >> 31) ? 16u : 12u;
+	unsigned ncb = id1 & 0xffu;
+	unsigned ns2cb = (id1 >> 16) & 0xffu;
+	uint32_t gr1 = 1u << pgshift;
+	uint32_t cb0 = (1u << (((id1 >> 28) & 7u) + 1u)) << pgshift;
+	unsigned nsmr = id0 & 0xffu;
+
+	uint32_t used[8] = { 0 };
+	for (unsigned i = 0; i < nsmr && i < 128u; i++) {
+		uint32_t smr = cam_rd(smmu + 0x800u + 4u * i);
+		uint32_t s2cr = cam_rd(smmu + 0xc00u + 4u * i);
+		if ((smr & (1u << 31)) && ((s2cr >> 16) & 3u) == 0) {
+			used[(s2cr & 0xffu) / 32u] |= 1u << ((s2cr & 0xffu) % 32u);
+		}
+	}
+
+	int cb = -1;
+	for (unsigned c = ns2cb; c < ncb && c < 256u; c++) {
+		if (!(used[c / 32u] & (1u << (c % 32u))) &&
+		    !(cam_rd(smmu + cb0 + (c << pgshift)) & 1u)) {
+			cb = (int)c;
+			break;
+		}
+	}
+	if (cb < 0) {
+		printf("CAM: SMMU no free context bank (ns2cb=%u ncb=%u)\n", ns2cb, ncb);
+		return false;
+	}
+
+	vm_offset_t l1v = 0;
+	if (kmem_alloc_contig(kernel_map, &l1v, 0x1000u, PAGE_MASK, 0, 0,
+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || l1v == 0) {
+		printf("CAM: SMMU L1 table alloc failed\n");
+		return false;
+	}
+	ppnum_t l1_pn = pmap_find_phys(kernel_pmap, (addr64_t)l1v);
+	if (l1_pn == 0) {
+		printf("CAM: SMMU L1 pmap_find_phys failed\n");
+		return false;
+	}
+	uint64_t l1_pa = ptoa_64(l1_pn);
+	uint64_t block = pa & ~0x3fffffffULL;
+	uint64_t end_block = (pa + (uint64_t)len - 1ULL) & ~0x3fffffffULL;
+	uint64_t attr = (1ULL << 10) | (2ULL << 8) | (1ULL << 6) | 1ULL;
+	volatile uint64_t *l1 = (volatile uint64_t *)l1v;
+	l1[1] = block | attr;
+	l1[2] = ((end_block != block) ? end_block : (block + 0x40000000ULL)) | attr;
+	sweet_dma_sync_va((const void *)l1v, 0x1000u);
+
+	uint32_t cb_off = cb0 + ((uint32_t)cb << pgshift);
+	unsigned asid = (unsigned)cb;
+	cam_wr(smmu + cb_off + 0x0u, 0u);                                  /* SCTLR off */
+	cam_wr(smmu + cb_off + 0x58u, 0xffffffffu);                        /* FSR clear */
+	cam_wr(smmu + gr1 + 0x800u + 4u * (uint32_t)cb, 1u);               /* CBA2R VA64 */
+	cam_wr(smmu + gr1 + 4u * (uint32_t)cb, (1u << 16) | (0xfu << 12) | (3u << 8)); /* CBAR */
+	cam_wr(smmu + cb_off + 0x10u, (7u << 15) | 2u);                    /* TCR2: PA 40b */
+	cam_wr(smmu + cb_off + 0x30u, 25u | (1u << 23));                   /* TCR: T0SZ=25, EPD1 */
+	cam_wr(smmu + cb_off + 0x34u, asid);                               /* CONTEXTIDR */
+	cam_wr64(smmu + cb_off + 0x20u, l1_pa | ((uint64_t)asid << 48));   /* TTBR0 */
+	cam_wr64(smmu + cb_off + 0x28u, 0ULL);                             /* TTBR1 */
+	cam_wr(smmu + cb_off + 0x38u, 0x44u);                              /* MAIR0 Normal NC */
+	cam_wr(smmu + cb_off + 0x618u, 0u);                                /* TLBIALL */
+	cam_wr(smmu + cb_off + 0x7f0u, 0u);                                /* TLBSYNC */
+	for (unsigned t = 0; t < 100000u && (cam_rd(smmu + cb_off + 0x7f4u) & 1u); t++) {
+		IODelay(1);
+	}
+	cam_wr(smmu + cb_off + 0x0u, (1u << 6) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);
+	if (!(cam_rd(smmu + cb_off + 0x0u) & 1u)) {
+		printf("CAM: SMMU cb %d did not enable\n", cb);
+		return false;
+	}
+
+	uint32_t iova = 0x40000000u + (uint32_t)(pa & 0x3fffffffULL);
+	printf("CAM: SMMU cam cb=%d ttbr0=%#llx block=%#llx -> iova=%#x\n",
+	    cb, (unsigned long long)l1_pa, (unsigned long long)block, (unsigned)iova);
+
+	static const unsigned ife_sids[] = { 0x840u, 0x860u, 0xa40u, 0xa60u, 0xc40u, 0xc60u, 0xe40u, 0xe60u };
+	unsigned next_smr = 0;
+	for (unsigned s = 0; s < sizeof(ife_sids) / sizeof(ife_sids[0]); s++) {
+		unsigned sid = ife_sids[s];
+		int free_smr = -1, match = -1;
+
+		for (unsigned i = 0; i < nsmr && i < 128u; i++) {
+			uint32_t smr = cam_rd(smmu + 0x800u + 4u * i);
+			if (!(smr & (1u << 31))) {
+				if (free_smr < 0 && i >= next_smr) {
+					free_smr = (int)i;
+				}
+				continue;
+			}
+			uint32_t mask = (smr >> 16) & 0x7fffu;
+			if (((smr ^ sid) & ~mask & 0x7fffu) == 0 && match < 0) {
+				match = (int)i;
+			}
+		}
+		if (match >= 0) {
+			uint32_t smr = cam_rd(smmu + 0x800u + 4u * (unsigned)match);
+			if ((smr >> 16) & 0x7fffu) {
+				printf("CAM: SMMU sid %#x hits masked smr %d; skipping\n", sid, match);
+				continue;
+			}
+			cam_wr(smmu + 0xc00u + 4u * (unsigned)match, (uint32_t)cb);
+			uint32_t s2cr = cam_rd(smmu + 0xc00u + 4u * (unsigned)match);
+			printf("CAM: SMMU sid=%#x -> smr %d s2cr=%#x\n", sid, match, (unsigned)s2cr);
+			continue;
+		}
+		if (free_smr < 0) {
+			printf("CAM: SMMU no free SMR for sid=%#x\n", sid);
+			return false;
+		}
+		cam_wr(smmu + 0xc00u + 4u * (unsigned)free_smr, (uint32_t)cb);
+		cam_wr(smmu + 0x800u + 4u * (unsigned)free_smr, (1u << 31) | (sid & 0x7fffu));
+		next_smr = (unsigned)free_smr + 1u;
+		uint32_t s2cr = cam_rd(smmu + 0xc00u + 4u * (unsigned)free_smr);
+		printf("CAM: SMMU sid=%#x -> smr %d s2cr=%#x\n", sid, free_smr, (unsigned)s2cr);
+	}
+
+	*iova_out = iova;
+	*smmu_out = smmu;
+	*cb_off_out = cb_off;
+	return true;
+}
+
 static void
 cam_stage_c1b_tpg(vm_offset_t camcc)
 {
@@ -943,36 +1086,42 @@ cam_stage_c1b_tpg(vm_offset_t camcc)
 	}
 	IOSleep(250);
 
-	static const unsigned ife_sids[] = { 0x840u, 0x860u, 0xa40u, 0xa60u, 0xc40u, 0xc60u, 0xe40u, 0xe60u };
-	for (unsigned i = 0; i < sizeof(ife_sids) / sizeof(ife_sids[0]); i++) {
-		int se = sweet_smmu_map_sid(ife_sids[i]);
-		printf("CAM: SMMU map sid=%#x -> %d\n", ife_sids[i], se);
-	}
-	IOSleep(250);
-
 	vm_size_t bytes = (vm_size_t)cam_frame_stride * (vm_size_t)cam_frame_h;
 	vm_size_t rounded = round_page(512u * 1024u);
 	vm_offset_t kva = 0;
-	ppnum_t ceiling = (ppnum_t)((0x100000000ULL - (uint64_t)rounded) >> PAGE_SHIFT);
-	kern_return_t kr = kmem_alloc_contig(kernel_map, &kva, rounded, 0, ceiling, 0,
-	    KMA_KOBJECT | KMA_ZERO | KMA_DATA | KMA_LOMEM, VM_KERN_MEMORY_IOKIT);
+	kern_return_t kr = kmem_alloc_contig(kernel_map, &kva, rounded, PAGE_MASK, 0, 0,
+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
 	if (kr != KERN_SUCCESS || kva == 0) {
 		printf("CAM: kmem_alloc_contig failed kr=%d\n", kr);
 		return;
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)kva);
-	uint64_t pa = ptoa_64(pn);
-	if (pn == 0 || pa + rounded > 0x100000000ULL) {
-		printf("CAM: DMA PA out of 32-bit range: pn=%u pa=%#llx\n",
-		    (unsigned)pn, (unsigned long long)pa);
+	if (pn == 0) {
+		printf("CAM: DMA pmap_find_phys failed\n");
 		return;
 	}
+	for (unsigned i = 1; i < (unsigned)(rounded / PAGE_SIZE); i++) {
+		if (pmap_find_phys(kernel_pmap, (addr64_t)(kva + (vm_offset_t)i * PAGE_SIZE)) != pn + i) {
+			printf("CAM: DMA buffer not physically contiguous at page %u\n", i);
+			return;
+		}
+	}
+	uint64_t pa = ptoa_64(pn);
+
+	uint32_t dma_iova = 0, smmu_cb_off = 0;
+	vm_offset_t smmu = 0;
+	if (!cam_smmu_map_ife(pa, rounded, &dma_iova, &smmu, &smmu_cb_off)) {
+		printf("CAM: SMMU 32-bit IOVA mapping failed\n");
+		return;
+	}
+	IOSleep(250);
+
 	memset((void *)kva, 0x5a, bytes);
 	sweet_dma_sync_va((const void *)kva, bytes);
 	cam_frame_va = kva;
 	cam_frame_pa = pa;
-	printf("CAM: DMA buf kva=%p pa=%#llx size=%lu stride=%u (%ux%u)\n",
-	    (void *)kva, (unsigned long long)pa, (unsigned long)bytes,
+	printf("CAM: DMA buf kva=%p pa=%#llx iova=%#x size=%lu stride=%u (%ux%u)\n",
+	    (void *)kva, (unsigned long long)pa, (unsigned)dma_iova, (unsigned long)bytes,
 	    (unsigned)cam_frame_stride, (unsigned)cam_frame_w, (unsigned)cam_frame_h);
 	IOSleep(250);
 
@@ -1016,7 +1165,8 @@ cam_stage_c1b_tpg(vm_offset_t camcc)
 	cam_wr(vfe + VFE_BUS_WM0_BUF_HEIGHT_CFG, 0u);
 	cam_wr(vfe + VFE_BUS_WM0_PACKER_CFG, 0u);
 	cam_wr(vfe + VFE_BUS_WM0_STRIDE, 0xff01u);
-	cam_wr(vfe + VFE_BUS_WM0_IMAGE_ADDR, (uint32_t)pa);
+	cam_wr(vfe + VFE_BUS_WM0_IMAGE_ADDR, dma_iova);
+	cam_wr(vfe + VFE_BUS_WM0_IMAGE_ADDR_OFF, 0u);
 	cam_wr(vfe + VFE_BUS_WM0_FRAME_INC, (uint32_t)bytes);
 	cam_wr(vfe + VFE_BUS_WM0_CFG, 1u | (1u << 1)); /* EN | MODE_MIPI_RAW */
 	__asm__ volatile ("dsb sy" : : : "memory");
@@ -1100,8 +1250,13 @@ cam_stage_c1b_tpg(vm_offset_t camcc)
 	uint32_t c_fm0 = cam_rd(csid + CSID_RDI0_FMT_MEAS0);
 	uint32_t c_fm1 = cam_rd(csid + CSID_RDI0_FMT_MEAS1);
 	uint32_t c_fm2 = cam_rd(csid + CSID_RDI0_FMT_MEAS2);
+	uint32_t sm_fsr = cam_rd(smmu + smmu_cb_off + 0x58u);
+	uint32_t sm_far0 = cam_rd(smmu + smmu_cb_off + 0x60u);
+	uint32_t sm_far1 = cam_rd(smmu + smmu_cb_off + 0x64u);
+	uint32_t sm_fsyn = cam_rd(smmu + smmu_cb_off + 0x68u);
 
 	const uint8_t *p = (const uint8_t *)kva;
+	const uint8_t *m = p + (bytes / 2u);
 	uint32_t changed = 0;
 	for (vm_size_t i = 0; i < bytes; i++) {
 		if (p[i] != 0x5au) {
@@ -1110,6 +1265,8 @@ cam_stage_c1b_tpg(vm_offset_t camcc)
 	}
 	printf("CAM: C1b VFE irq0=%#x irq1=%#x viol=%#x bus0=%#x bus1=%#x wm0=%#x/%#x\n",
 	    (unsigned)v0, (unsigned)v1, (unsigned)viol, (unsigned)b0, (unsigned)b1, (unsigned)ws0, (unsigned)ws1);
+	printf("CAM: C1b SMMU fsr=%#x far=%#x_%08x fsynr0=%#x\n",
+	    (unsigned)sm_fsr, (unsigned)sm_far1, (unsigned)sm_far0, (unsigned)sm_fsyn);
 	printf("CAM: C1b CSID rx_irq=%#x rdi_irq=%#x rdi_st=%#x byte_cntr=%u fm=%#x/%#x/%#x\n",
 	    (unsigned)c_rx_irq, (unsigned)c_rdi_irq, (unsigned)c_rdi_st, (unsigned)c_bytes,
 	    (unsigned)c_fm0, (unsigned)c_fm1, (unsigned)c_fm2);
@@ -1117,6 +1274,9 @@ cam_stage_c1b_tpg(vm_offset_t camcc)
 	    (unsigned)changed, (unsigned long)bytes,
 	    p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
 	    p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+	printf("CAM: C1b mid16=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+	    m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+	    m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
 	cam_frame_ready = true;
 }
 
