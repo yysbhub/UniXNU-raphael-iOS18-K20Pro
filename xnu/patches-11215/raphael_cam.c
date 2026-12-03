@@ -69,6 +69,8 @@ extern void IODelay(unsigned int microseconds);
 #define CAM_CC_CCI_0_CMD_RCGR   0xc108u
 #define CAM_CC_CCI_0_CBCR       0xc120u
 #define CAM_CC_CPAS_AHB_CBCR    0xc168u
+#define CAM_CC_CAMNOC_AXI_RCGR  0xc170u
+#define CAM_CC_CAMNOC_AXI_CBCR  0xc18cu
 #define CAM_CC_TITAN_TOP_GDSCR  0xc1bcu
 #define CAM_CC_TITAN_TOP_CFG    0xc1c0u
 #define CAM_CC_CORE_AHB_CBCR    0xc1c8u
@@ -162,7 +164,11 @@ cam_cmd_db_find(const struct cam_cmd_db_header *db, const char *name, uint16_t *
 	char target[8] = { 0 };
 	uint32_t db_bytes = (uint32_t)(CAM_CMD_DB_SIZE - __offsetof(struct cam_cmd_db_header, data));
 
-	strlcpy(target, name, sizeof(target));
+	size_t namelen = strlen(name);
+	if (namelen > sizeof(target)) {
+		namelen = sizeof(target);
+	}
+	memcpy(target, name, namelen);
 	for (unsigned s = 0; s < 8; s++) {
 		const struct cam_cmd_db_slave *sl = &db->slave[s];
 		const struct cam_cmd_db_entry *ents;
@@ -269,7 +275,7 @@ cam_rpmh_write(vm_offset_t rsc_base, const uint32_t *addrs, const uint32_t *vals
 	return done != 0;
 }
 
-static void
+static bool
 cam_power_rails(void)
 {
 	const struct cam_cmd_db_header *db;
@@ -283,41 +289,62 @@ cam_power_rails(void)
 	if (db == NULL || db->magic[0] != 0xdb || db->magic[1] != 0x30 ||
 	    db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
 		printf("CAM: cmd-db invalid at %#lx\n", (unsigned long)CAM_CMD_DB_PA);
-		return;
+		return false;
 	}
 	cam_cmd_db_dump_interesting(db);
 
 	rsc_base = ml_io_map(CAM_RSC_DRV2_PA, CAM_RSC_SIZE);
 	if (rsc_base == 0) {
 		printf("CAM: failed to map RPMh RSC\n");
-		return;
+		return false;
 	}
 
-	/* Vote mmcx.lvl >= 64 (LOW_SVS) required for camcc / titan_top_gdsc */
+	/* Vote mmcx.lvl >= 128 (SVS, fallback >= 64 LOW_SVS) required before touching CAMCC */
 	e = cam_cmd_db_find(db, "mmcx.lvl", NULL, &data);
-	if (e != NULL) {
-		uint32_t vote = 2u;
+	if (e == NULL) {
+		printf("CAM: ABORT — mmcx.lvl not found in cmd-db\n");
+		return false;
+	}
+	uint32_t mmcx_vote = 2u;
+	if (data != NULL && e->length >= 2) {
+		uint32_t low_idx = 0, svs_idx = 0;
+		bool have_low = false, have_svs = false;
+		char lvls[160];
+		int at = 0;
 
-		if (data != NULL && e->length >= 2) {
-			for (unsigned l = 0; l < e->length / 2u; l++) {
-				uint32_t lvl = (uint32_t)data[2u * l] | ((uint32_t)data[2u * l + 1u] << 8);
+		lvls[0] = 0;
+		for (unsigned l = 0; l < e->length / 2u && l < 16u; l++) {
+			uint32_t lvl = (uint32_t)data[2u * l] | ((uint32_t)data[2u * l + 1u] << 8);
 
-				if (l > 0 && lvl == 0) {
-					break;
-				}
-				if (lvl >= 64u) {
-					vote = l;
-					break;
-				}
+			if (l > 0 && lvl == 0) {
+				break;
+			}
+			if (at < (int)sizeof(lvls) - 10) {
+				at += snprintf(lvls + at, sizeof(lvls) - (size_t)at, " %u:%u", l, (unsigned)lvl);
+			}
+			if (!have_low && lvl >= 64u) {
+				low_idx = l;
+				have_low = true;
+			}
+			if (!have_svs && lvl >= 128u) {
+				svs_idx = l;
+				have_svs = true;
 			}
 		}
-		printf("CAM: mmcx.lvl addr=%#x vote=%u\n", (unsigned)e->address, (unsigned)vote);
-		addrs[n] = e->address;
-		vals[n] = vote;
-		n++;
-	} else {
-		printf("CAM: mmcx.lvl not found in cmd-db\n");
+		printf("CAM: mmcx.lvl addr=%#x levels:%s\n", (unsigned)e->address, lvls);
+		if (have_svs) {
+			mmcx_vote = svs_idx;
+		} else if (have_low) {
+			mmcx_vote = low_idx;
+		}
 	}
+	printf("CAM: voting mmcx.lvl addr=%#x idx=%u\n", (unsigned)e->address, (unsigned)mmcx_vote);
+	uint32_t mmcx_addr = e->address;
+	if (!cam_rpmh_write(rsc_base, &mmcx_addr, &mmcx_vote, 1u)) {
+		printf("CAM: ABORT — mmcx.lvl vote failed\n");
+		return false;
+	}
+	IOSleep(10);
 
 	/* Rear IMX586 rails from raphael-sm8150-camera-sensor.dtsi */
 	struct {
@@ -361,6 +388,7 @@ cam_power_rails(void)
 		cam_rpmh_write(rsc_base, addrs, vals, n);
 	}
 	IOSleep(10);
+	return true;
 }
 
 static bool
@@ -380,6 +408,16 @@ cam_clk_enable(vm_offset_t base, uint32_t reg, const char *name)
 	}
 	printf("CAM: clk %s (%#x) HALT TIMEOUT (val=%#x)\n", name, (unsigned)reg, (unsigned)cam_rd(base + reg));
 	return false;
+}
+
+static void
+cam_clk_enable_delay(vm_offset_t base, uint32_t reg, const char *name)
+{
+	uint32_t v = cam_rd(base + reg);
+
+	cam_wr(base + reg, v | 1u);
+	IODelay(50);
+	printf("CAM: clk %s (%#x) delay-enabled -> %#x\n", name, (unsigned)reg, (unsigned)cam_rd(base + reg));
 }
 
 static void
@@ -410,10 +448,11 @@ cam_clocks_on(void)
 		printf("CAM: failed to map GCC/CAMCC\n");
 		return false;
 	}
-	cam_clk_enable(gcc, GCC_CAMERA_AHB_CBCR, "gcc_camera_ahb");
-	cam_clk_enable(gcc, GCC_CAMERA_XO_CBCR, "gcc_camera_xo");
+	cam_clk_enable_delay(gcc, GCC_CAMERA_AHB_CBCR, "gcc_camera_ahb");
+	cam_clk_enable_delay(gcc, GCC_CAMERA_XO_CBCR, "gcc_camera_xo");
 	cam_clk_enable(gcc, GCC_CAMERA_HF_AXI_CBCR, "gcc_camera_hf_axi");
 	cam_clk_enable(gcc, GCC_CAMERA_SF_AXI_CBCR, "gcc_camera_sf_axi");
+	IOSleep(300);
 
 	/* Critical GDSC clock before toggling titan_top_gdsc */
 	cam_wr(camcc + CAM_CC_GDSC_CLK_CBCR, cam_rd(camcc + CAM_CC_GDSC_CLK_CBCR) | 1u);
@@ -436,17 +475,22 @@ cam_clocks_on(void)
 	}
 	printf("CAM: titan_top_gdsc %s: gdscr=%#x cfg=%#x\n",
 	    gdsc_ok ? "ON" : "TIMEOUT", (unsigned)gdscr, (unsigned)cfg);
+	if (!gdsc_ok) {
+		printf("CAM: ABORT — titan_top_gdsc did not power on\n");
+		return false;
+	}
 
 	cam_rcg_xo(camcc, CAM_CC_SLOW_AHB_RCGR, "cam_cc_slow_ahb_src");
+	cam_rcg_xo(camcc, CAM_CC_CAMNOC_AXI_RCGR, "cam_cc_camnoc_axi_src");
 	cam_rcg_xo(camcc, CAM_CC_CCI_0_CMD_RCGR, "cam_cc_cci_0_src");
 	cam_rcg_xo(camcc, CAM_CC_MCLK0_CMD_RCGR, "cam_cc_mclk0_src");
 
-	bool ok = true;
-	ok &= cam_clk_enable(camcc, CAM_CC_CPAS_AHB_CBCR, "cam_cc_cpas_ahb");
-	ok &= cam_clk_enable(camcc, CAM_CC_CORE_AHB_CBCR, "cam_cc_core_ahb");
-	ok &= cam_clk_enable(camcc, CAM_CC_CCI_0_CBCR, "cam_cc_cci_0");
-	ok &= cam_clk_enable(camcc, CAM_CC_MCLK0_CBCR, "cam_cc_mclk0");
-	return gdsc_ok && ok;
+	bool cpas_ok = cam_clk_enable(camcc, CAM_CC_CPAS_AHB_CBCR, "cam_cc_cpas_ahb");
+	cam_clk_enable_delay(camcc, CAM_CC_CORE_AHB_CBCR, "cam_cc_core_ahb");
+	cam_clk_enable(camcc, CAM_CC_CAMNOC_AXI_CBCR, "cam_cc_camnoc_axi");
+	bool cci_ok = cam_clk_enable(camcc, CAM_CC_CCI_0_CBCR, "cam_cc_cci_0");
+	cam_clk_enable(camcc, CAM_CC_MCLK0_CBCR, "cam_cc_mclk0");
+	return gdsc_ok && cpas_ok && cci_ok;
 }
 
 static void
@@ -652,23 +696,46 @@ cam_cci_read_reg16(vm_offset_t cci, uint8_t addr7, uint16_t reg16, uint8_t *out,
 static void
 raphael_cam_thread(void *arg __unused, wait_result_t wr __unused)
 {
-	uint32_t delay_s = 75u, wifi_on = 0;
+	uint32_t delay_s = 75u, wifi_on = 0, max_step = 5u;
 	vm_offset_t east = 0, cci = 0;
 
 	if (!PE_parse_boot_argn("wifi", &wifi_on, sizeof(wifi_on)) || wifi_on == 0) {
 		delay_s = 15u;
 	}
 	PE_parse_boot_argn("raphael_cam_delay", &delay_s, sizeof(delay_s));
+	PE_parse_boot_argn("raphael_cam_step", &max_step, sizeof(max_step));
 	for (uint32_t s = 0; s < delay_s; s++) {
 		IOSleep(1000);
 	}
 
-	printf("CAM: Stage C1a probe starting (delay=%us)\n", (unsigned)delay_s);
-	cam_power_rails();
+	printf("CAM: Stage C1a probe starting (delay=%us step=%u)\n", (unsigned)delay_s, (unsigned)max_step);
+	if (!cam_power_rails()) {
+		printf("CAM: aborting before CAMCC/CCI0 due to power/mmcx failure\n");
+		return;
+	}
+	IOSleep(300);
+	if (max_step < 2u) {
+		printf("CAM: stopped after step 1\n");
+		return;
+	}
 	if (!cam_clocks_on()) {
-		printf("CAM: clock bring-up incomplete; continuing to probe CCI anyway\n");
+		printf("CAM: aborting before CCI0 to avoid unclocked bus hang\n");
+		return;
+	}
+	IOSleep(300);
+	if (max_step < 3u) {
+		printf("CAM: stopped after step 2\n");
+		return;
 	}
 	cam_pins_power_up(&east);
+	IOSleep(300);
+	if (max_step < 4u) {
+		if (east != 0) {
+			cam_tlmm_cfg(east, 28, 0, 0, 0, true, false);
+		}
+		printf("CAM: stopped after step 3\n");
+		return;
+	}
 
 	cci = ml_io_map(CAM_CCI0_PA, CAM_CCI0_SIZE);
 	if (cci == 0) {
@@ -678,6 +745,13 @@ raphael_cam_thread(void *arg __unused, wait_result_t wr __unused)
 	printf("CAM: CCI0 HW_VERSION=%#x\n", (unsigned)cam_rd(cci + CCI_HW_VERSION));
 	if (!cam_cci_reset(cci, true)) {
 		printf("CAM: CCI0 initial reset failed; skipping scan\n");
+		return;
+	}
+	if (max_step < 5u) {
+		if (east != 0) {
+			cam_tlmm_cfg(east, 28, 0, 0, 0, true, false);
+		}
+		printf("CAM: stopped after step 4\n");
 		return;
 	}
 
