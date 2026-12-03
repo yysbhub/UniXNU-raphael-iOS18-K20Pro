@@ -41,7 +41,7 @@ extern void IODelay(unsigned int microseconds);
 #define CAM_CC_SIZE             0x10000UL
 #define CAM_TLMM_EAST_PA        0x03500000UL
 #define CAM_TLMM_NORTH_PA       0x03900000UL
-#define CAM_TLMM_SIZE           0x100000UL
+#define CAM_TLMM_PAGE_SIZE      0x1000UL
 #define CAM_CCI0_PA             0x0ac4a000UL
 #define CAM_CCI0_SIZE           0x1000UL
 
@@ -71,6 +71,7 @@ extern void IODelay(unsigned int microseconds);
 #define CAM_CC_CPAS_AHB_CBCR    0xc168u
 #define CAM_CC_CAMNOC_AXI_RCGR  0xc170u
 #define CAM_CC_CAMNOC_AXI_CBCR  0xc18cu
+#define CAM_CC_CAMNOC_DCD_XO_CBCR 0xc194u
 #define CAM_CC_TITAN_TOP_GDSCR  0xc1bcu
 #define CAM_CC_TITAN_TOP_CFG    0xc1c0u
 #define CAM_CC_CORE_AHB_CBCR    0xc1c8u
@@ -450,9 +451,7 @@ cam_clocks_on(void)
 	}
 	cam_clk_enable_delay(gcc, GCC_CAMERA_AHB_CBCR, "gcc_camera_ahb");
 	cam_clk_enable_delay(gcc, GCC_CAMERA_XO_CBCR, "gcc_camera_xo");
-	cam_clk_enable(gcc, GCC_CAMERA_HF_AXI_CBCR, "gcc_camera_hf_axi");
-	cam_clk_enable(gcc, GCC_CAMERA_SF_AXI_CBCR, "gcc_camera_sf_axi");
-	IOSleep(300);
+	IOSleep(100);
 
 	/* Critical GDSC clock before toggling titan_top_gdsc */
 	cam_wr(camcc + CAM_CC_GDSC_CLK_CBCR, cam_rd(camcc + CAM_CC_GDSC_CLK_CBCR) | 1u);
@@ -488,52 +487,101 @@ cam_clocks_on(void)
 	bool cpas_ok = cam_clk_enable(camcc, CAM_CC_CPAS_AHB_CBCR, "cam_cc_cpas_ahb");
 	cam_clk_enable_delay(camcc, CAM_CC_CORE_AHB_CBCR, "cam_cc_core_ahb");
 	cam_clk_enable(camcc, CAM_CC_CAMNOC_AXI_CBCR, "cam_cc_camnoc_axi");
+	cam_clk_enable(camcc, CAM_CC_CAMNOC_DCD_XO_CBCR, "cam_cc_camnoc_dcd_xo");
 	bool cci_ok = cam_clk_enable(camcc, CAM_CC_CCI_0_CBCR, "cam_cc_cci_0");
 	cam_clk_enable(camcc, CAM_CC_MCLK0_CBCR, "cam_cc_mclk0");
+
+	/* Enable GCC camera AXI branches after titan_top_gdsc and cam_cc_camnoc_axi are on */
+	cam_clk_enable(gcc, GCC_CAMERA_HF_AXI_CBCR, "gcc_camera_hf_axi");
+	cam_clk_enable(gcc, GCC_CAMERA_SF_AXI_CBCR, "gcc_camera_sf_axi");
 	return gdsc_ok && cpas_ok && cci_ok;
 }
 
 static void
-cam_tlmm_cfg(vm_offset_t tile, unsigned gpio, unsigned func, unsigned drive, unsigned pull,
+cam_tlmm_pin_cfg(vm_offset_t pin_va, unsigned gpio, unsigned func, unsigned drive, unsigned pull,
     bool output, bool high)
 {
-	vm_offset_t g = tile + (vm_offset_t)gpio * 0x1000u;
+	uint32_t cfg0 = cam_rd(pin_va + 0x0u);
+	uint32_t io0 = cam_rd(pin_va + 0x4u);
 
 	if (output) {
-		cam_wr(g + 0x4u, high ? 2u : 0u);
+		uint32_t io1 = high ? (io0 | 2u) : (io0 & ~2u);
+		cam_wr(pin_va + 0x4u, io1);
 	}
-	cam_wr(g + 0x0u, (pull & 3u) | ((func & 0xfu) << 2) | ((drive & 7u) << 6) | (output ? (1u << 9) : 0u));
+	uint32_t cfg1 = (cfg0 & ~0x3ffu) | (pull & 3u) | ((func & 0xfu) << 2) |
+	    ((drive & 7u) << 6) | (output ? (1u << 9) : 0u);
+	cam_wr(pin_va + 0x0u, cfg1);
+
+	uint32_t cfg2 = cam_rd(pin_va + 0x0u);
+	uint32_t io2 = cam_rd(pin_va + 0x4u);
+	printf("CAM: TLMM gpio%u cfg %#x->%#x io %#x->%#x\n",
+	    gpio, (unsigned)cfg0, (unsigned)cfg2, (unsigned)io0, (unsigned)io2);
+}
+
+static vm_offset_t
+cam_tlmm_map_pin(vm_offset_t tile_pa, unsigned gpio, const char *label)
+{
+	vm_offset_t pa = tile_pa + (vm_offset_t)gpio * 0x1000UL;
+
+	printf("CAM: TLMM map gpio%u (%s) pa=%#lx\n", gpio, label, (unsigned long)pa);
+	IOSleep(250);
+	return ml_io_map(pa, CAM_TLMM_PAGE_SIZE);
 }
 
 static void
-cam_pins_power_up(vm_offset_t *east_out)
+cam_pins_power_up(vm_offset_t *reset_va_out, uint32_t skip_mask)
 {
-	vm_offset_t north = ml_io_map(CAM_TLMM_NORTH_PA, CAM_TLMM_SIZE);
-	vm_offset_t east = ml_io_map(CAM_TLMM_EAST_PA, CAM_TLMM_SIZE);
+	struct {
+		vm_offset_t tile_pa;
+		unsigned gpio;
+		const char *label;
+		unsigned func, drive, pull;
+		bool output, high;
+		unsigned settle_ms;
+		bool is_reset;
+	} pins[] = {
+		{ CAM_TLMM_NORTH_PA, 97u, "viodd_1v8", 0u, 0u, 0u, true,  true,  2u, false },
+		{ CAM_TLMM_NORTH_PA, 90u, "vdig_en",   0u, 0u, 0u, true,  true,  2u, false },
+		{ CAM_TLMM_NORTH_PA, 13u, "mclk0",     1u, 0u, 0u, false, false, 0u, false },
+		{ CAM_TLMM_NORTH_PA, 17u, "cci0_sda",  1u, 0u, 3u, false, false, 0u, false },
+		{ CAM_TLMM_NORTH_PA, 18u, "cci0_scl",  1u, 0u, 3u, false, false, 0u, false },
+		{ CAM_TLMM_EAST_PA,  28u, "camw_rst",  0u, 0u, 0u, true,  false, 5u, true  },
+	};
 
-	if (east_out != NULL) {
-		*east_out = east;
+	if (reset_va_out != NULL) {
+		*reset_va_out = 0;
 	}
-	if (north == 0 || east == 0) {
-		printf("CAM: failed to map TLMM NORTH/EAST\n");
-		return;
+	for (unsigned idx = 0; idx < sizeof(pins) / sizeof(pins[0]); idx++) {
+		if (skip_mask & (1u << idx)) {
+			printf("CAM: TLMM skipping gpio%u (%s)\n", pins[idx].gpio, pins[idx].label);
+			IOSleep(250);
+			continue;
+		}
+		vm_offset_t pin_va = cam_tlmm_map_pin(pins[idx].tile_pa, pins[idx].gpio, pins[idx].label);
+		if (pin_va == 0) {
+			printf("CAM: TLMM map failed for gpio%u (%s)\n", pins[idx].gpio, pins[idx].label);
+			IOSleep(250);
+			continue;
+		}
+		if (pins[idx].is_reset) {
+			if (reset_va_out != NULL) {
+				*reset_va_out = pin_va;
+			}
+			cam_tlmm_pin_cfg(pin_va, pins[idx].gpio, pins[idx].func, pins[idx].drive,
+			    pins[idx].pull, true, false);
+			IOSleep(5);
+			cam_tlmm_pin_cfg(pin_va, pins[idx].gpio, pins[idx].func, pins[idx].drive,
+			    pins[idx].pull, true, true);
+			IOSleep(15);
+		} else {
+			cam_tlmm_pin_cfg(pin_va, pins[idx].gpio, pins[idx].func, pins[idx].drive,
+			    pins[idx].pull, pins[idx].output, pins[idx].high);
+			if (pins[idx].settle_ms > 0) {
+				IOSleep(pins[idx].settle_ms);
+			}
+		}
+		IOSleep(250);
 	}
-	/* camera_viodd_ldo (1.8V): GPIO 97 NORTH out=1 */
-	cam_tlmm_cfg(north, 97, 0, 0, 0, true, true);
-	IOSleep(2);
-	/* CAMW_VDIG_EN: GPIO 90 NORTH out=1 */
-	cam_tlmm_cfg(north, 90, 0, 0, 0, true, true);
-	IOSleep(2);
-	/* CAM_MCLK0: GPIO 13 NORTH func 1 */
-	cam_tlmm_cfg(north, 13, 1, 0, 0, false, false);
-	/* CCI_I2C_SDA0 / SCL0: GPIO 17 / 18 NORTH func 1, pull-up (3) */
-	cam_tlmm_cfg(north, 17, 1, 0, 3, false, false);
-	cam_tlmm_cfg(north, 18, 1, 0, 3, false, false);
-	/* CAMW_RESET: GPIO 28 EAST low -> 5ms -> high -> 15ms */
-	cam_tlmm_cfg(east, 28, 0, 0, 0, true, false);
-	IOSleep(5);
-	cam_tlmm_cfg(east, 28, 0, 0, 0, true, true);
-	IOSleep(15);
 	printf("CAM: TLMM pins configured & IMX586 reset released\n");
 }
 
@@ -696,19 +744,21 @@ cam_cci_read_reg16(vm_offset_t cci, uint8_t addr7, uint16_t reg16, uint8_t *out,
 static void
 raphael_cam_thread(void *arg __unused, wait_result_t wr __unused)
 {
-	uint32_t delay_s = 75u, wifi_on = 0, max_step = 5u;
-	vm_offset_t east = 0, cci = 0;
+	uint32_t delay_s = 75u, wifi_on = 0, max_step = 5u, skip_pins = 0;
+	vm_offset_t reset_va = 0, cci = 0;
 
 	if (!PE_parse_boot_argn("wifi", &wifi_on, sizeof(wifi_on)) || wifi_on == 0) {
 		delay_s = 15u;
 	}
 	PE_parse_boot_argn("raphael_cam_delay", &delay_s, sizeof(delay_s));
 	PE_parse_boot_argn("raphael_cam_step", &max_step, sizeof(max_step));
+	PE_parse_boot_argn("raphael_cam_skip_pins", &skip_pins, sizeof(skip_pins));
 	for (uint32_t s = 0; s < delay_s; s++) {
 		IOSleep(1000);
 	}
 
-	printf("CAM: Stage C1a probe starting (delay=%us step=%u)\n", (unsigned)delay_s, (unsigned)max_step);
+	printf("CAM: Stage C1a probe starting (delay=%us step=%u skip_pins=%#x)\n",
+	    (unsigned)delay_s, (unsigned)max_step, (unsigned)skip_pins);
 	if (!cam_power_rails()) {
 		printf("CAM: aborting before CAMCC/CCI0 due to power/mmcx failure\n");
 		return;
@@ -727,29 +777,32 @@ raphael_cam_thread(void *arg __unused, wait_result_t wr __unused)
 		printf("CAM: stopped after step 2\n");
 		return;
 	}
-	cam_pins_power_up(&east);
+	cam_pins_power_up(&reset_va, skip_pins);
 	IOSleep(300);
 	if (max_step < 4u) {
-		if (east != 0) {
-			cam_tlmm_cfg(east, 28, 0, 0, 0, true, false);
+		if (reset_va != 0) {
+			cam_tlmm_pin_cfg(reset_va, 28, 0, 0, 0, true, false);
 		}
 		printf("CAM: stopped after step 3\n");
 		return;
 	}
 
+	printf("CAM: mapping & reading CCI0 HW_VERSION (pa=%#lx)...\n", (unsigned long)CAM_CCI0_PA);
+	IOSleep(250);
 	cci = ml_io_map(CAM_CCI0_PA, CAM_CCI0_SIZE);
 	if (cci == 0) {
 		printf("CAM: failed to map CCI0\n");
 		return;
 	}
 	printf("CAM: CCI0 HW_VERSION=%#x\n", (unsigned)cam_rd(cci + CCI_HW_VERSION));
+	IOSleep(250);
 	if (!cam_cci_reset(cci, true)) {
 		printf("CAM: CCI0 initial reset failed; skipping scan\n");
 		return;
 	}
 	if (max_step < 5u) {
-		if (east != 0) {
-			cam_tlmm_cfg(east, 28, 0, 0, 0, true, false);
+		if (reset_va != 0) {
+			cam_tlmm_pin_cfg(reset_va, 28, 0, 0, 0, true, false);
 		}
 		printf("CAM: stopped after step 4\n");
 		return;
@@ -788,8 +841,8 @@ raphael_cam_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 
 	/* Return sensor reset low cleanly until Stage C1b streaming */
-	if (east != 0) {
-		cam_tlmm_cfg(east, 28, 0, 0, 0, true, false);
+	if (reset_va != 0) {
+		cam_tlmm_pin_cfg(reset_va, 28, 0, 0, 0, true, false);
 	}
 	printf("CAM: Stage C1a probe complete\n");
 }
