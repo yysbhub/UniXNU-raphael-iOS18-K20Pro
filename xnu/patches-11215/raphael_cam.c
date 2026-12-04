@@ -1169,30 +1169,30 @@ cam_raw10_to_nv12(const uint8_t *raw, uint8_t *nv12, uint32_t *avg8_out)
 			cam_extract_rgb(phase, r2[boff], r2[boff + 1u], r3[boff], r3[boff + 1u], &rc, &gc, &bc);
 			cam_extract_rgb(phase, r2[boff + 2u], r2[boff + 3u], r3[boff + 2u], r3[boff + 3u], &rd, &gd, &bd);
 
-			int32_t R0 = cam_gamma_lut[cam_clamp_u8((((ra > 16 ? ra - 16 : 0) * (int32_t)gain_r) >> 8))];
-			int32_t G0 = cam_gamma_lut[cam_clamp_u8((((ga > 16 ? ga - 16 : 0) * (int32_t)gain_g) >> 8))];
-			int32_t B0 = cam_gamma_lut[cam_clamp_u8((((ba > 16 ? ba - 16 : 0) * (int32_t)gain_b) >> 8))];
+			int32_t cr0 = cam_gamma_lut[cam_clamp_u8((((ra > 16 ? ra - 16 : 0) * (int32_t)gain_r) >> 8))];
+			int32_t cg0 = cam_gamma_lut[cam_clamp_u8((((ga > 16 ? ga - 16 : 0) * (int32_t)gain_g) >> 8))];
+			int32_t cb0 = cam_gamma_lut[cam_clamp_u8((((ba > 16 ? ba - 16 : 0) * (int32_t)gain_b) >> 8))];
 
-			int32_t R1 = cam_gamma_lut[cam_clamp_u8((((rb > 16 ? rb - 16 : 0) * (int32_t)gain_r) >> 8))];
-			int32_t G1 = cam_gamma_lut[cam_clamp_u8((((gb > 16 ? gb - 16 : 0) * (int32_t)gain_g) >> 8))];
-			int32_t B1 = cam_gamma_lut[cam_clamp_u8((((bb > 16 ? bb - 16 : 0) * (int32_t)gain_b) >> 8))];
+			int32_t cr1 = cam_gamma_lut[cam_clamp_u8((((rb > 16 ? rb - 16 : 0) * (int32_t)gain_r) >> 8))];
+			int32_t cg1 = cam_gamma_lut[cam_clamp_u8((((gb > 16 ? gb - 16 : 0) * (int32_t)gain_g) >> 8))];
+			int32_t cb1 = cam_gamma_lut[cam_clamp_u8((((bb > 16 ? bb - 16 : 0) * (int32_t)gain_b) >> 8))];
 
-			int32_t R2 = cam_gamma_lut[cam_clamp_u8((((rc > 16 ? rc - 16 : 0) * (int32_t)gain_r) >> 8))];
-			int32_t G2 = cam_gamma_lut[cam_clamp_u8((((gc > 16 ? gc - 16 : 0) * (int32_t)gain_g) >> 8))];
-			int32_t B2 = cam_gamma_lut[cam_clamp_u8((((bc > 16 ? bc - 16 : 0) * (int32_t)gain_b) >> 8))];
+			int32_t cr2 = cam_gamma_lut[cam_clamp_u8((((rc > 16 ? rc - 16 : 0) * (int32_t)gain_r) >> 8))];
+			int32_t cg2 = cam_gamma_lut[cam_clamp_u8((((gc > 16 ? gc - 16 : 0) * (int32_t)gain_g) >> 8))];
+			int32_t cb2 = cam_gamma_lut[cam_clamp_u8((((bc > 16 ? bc - 16 : 0) * (int32_t)gain_b) >> 8))];
 
-			int32_t R3 = cam_gamma_lut[cam_clamp_u8((((rd > 16 ? rd - 16 : 0) * (int32_t)gain_r) >> 8))];
-			int32_t G3 = cam_gamma_lut[cam_clamp_u8((((gd > 16 ? gd - 16 : 0) * (int32_t)gain_g) >> 8))];
-			int32_t B3 = cam_gamma_lut[cam_clamp_u8((((bd > 16 ? bd - 16 : 0) * (int32_t)gain_b) >> 8))];
+			int32_t cr3 = cam_gamma_lut[cam_clamp_u8((((rd > 16 ? rd - 16 : 0) * (int32_t)gain_r) >> 8))];
+			int32_t cg3 = cam_gamma_lut[cam_clamp_u8((((gd > 16 ? gd - 16 : 0) * (int32_t)gain_g) >> 8))];
+			int32_t cb3 = cam_gamma_lut[cam_clamp_u8((((bd > 16 ? bd - 16 : 0) * (int32_t)gain_b) >> 8))];
 
-			y0[bx]      = cam_clamp_u8(16 + ((66 * R0 + 129 * G0 + 25 * B0 + 128) >> 8));
-			y0[bx + 1u] = cam_clamp_u8(16 + ((66 * R1 + 129 * G1 + 25 * B1 + 128) >> 8));
-			y1[bx]      = cam_clamp_u8(16 + ((66 * R2 + 129 * G2 + 25 * B2 + 128) >> 8));
-			y1[bx + 1u] = cam_clamp_u8(16 + ((66 * R3 + 129 * G3 + 25 * B3 + 128) >> 8));
+			y0[bx]      = cam_clamp_u8(16 + ((66 * cr0 + 129 * cg0 + 25 * cb0 + 128) >> 8));
+			y0[bx + 1u] = cam_clamp_u8(16 + ((66 * cr1 + 129 * cg1 + 25 * cb1 + 128) >> 8));
+			y1[bx]      = cam_clamp_u8(16 + ((66 * cr2 + 129 * cg2 + 25 * cb2 + 128) >> 8));
+			y1[bx + 1u] = cam_clamp_u8(16 + ((66 * cr3 + 129 * cg3 + 25 * cb3 + 128) >> 8));
 
-			int32_t Rm = (R0 + R1 + R2 + R3 + 2) >> 2;
-			int32_t Gm = (G0 + G1 + G2 + G3 + 2) >> 2;
-			int32_t Bm = (B0 + B1 + B2 + B3 + 2) >> 2;
+			int32_t Rm = (cr0 + cr1 + cr2 + cr3 + 2) >> 2;
+			int32_t Gm = (cg0 + cg1 + cg2 + cg3 + 2) >> 2;
+			int32_t Bm = (cb0 + cb1 + cb2 + cb3 + 2) >> 2;
 			uv[bx]      = cam_clamp_u8(128 + ((-38 * Rm - 74 * Gm + 112 * Bm + 128) >> 8));
 			uv[bx + 1u] = cam_clamp_u8(128 + ((112 * Rm - 94 * Gm - 18 * Bm + 128) >> 8));
 		}
