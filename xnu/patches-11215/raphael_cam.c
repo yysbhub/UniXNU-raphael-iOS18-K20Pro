@@ -529,21 +529,86 @@ cam_clk_enable_delay(vm_offset_t base, uint32_t reg, const char *name)
 }
 
 static void
-cam_rcg_xo(vm_offset_t base, uint32_t cmd_reg, const char *name)
+cam_rcg_set(vm_offset_t base, uint32_t cmd_reg, uint32_t src_sel, uint32_t hid_div, const char *name)
 {
-	/* CFG_RCGR is at cmd_reg + 4: src=0 (BI_TCXO 19.2MHz), div=0 (/1), mode=0 */
-	cam_wr(base + cmd_reg + 4u, 0u);
+	/* CFG_RCGR is at cmd_reg + 4: src in [10:8], hid_div (2*div - 1) in [4:0] */
+	uint32_t cfg = ((src_sel & 7u) << 8) | (hid_div & 0x1fu);
+
+	cam_wr(base + cmd_reg + 4u, cfg);
 	uint32_t cmd = cam_rd(base + cmd_reg);
 	cam_wr(base + cmd_reg, cmd | 1u);
 	for (unsigned i = 0; i < 2000; i++) {
 		if ((cam_rd(base + cmd_reg) & 1u) == 0) {
-			printf("CAM: rcg %s (%#x) @ 19.2MHz OK\n", name, (unsigned)cmd_reg);
+			printf("CAM: rcg %s (%#x) src=%u hid=%u OK (cfg=%#x)\n",
+			    name, (unsigned)cmd_reg, (unsigned)src_sel, (unsigned)hid_div,
+			    (unsigned)cam_rd(base + cmd_reg + 4u));
 			return;
 		}
 		IODelay(1);
 	}
-	printf("CAM: rcg %s (%#x) update timeout (%#x)\n", name, (unsigned)cmd_reg,
-	    (unsigned)cam_rd(base + cmd_reg));
+	printf("CAM: rcg %s (%#x) update timeout (cmd=%#x cfg=%#x)\n", name, (unsigned)cmd_reg,
+	    (unsigned)cam_rd(base + cmd_reg), (unsigned)cam_rd(base + cmd_reg + 4u));
+}
+
+static void
+cam_rcg_xo(vm_offset_t base, uint32_t cmd_reg, const char *name)
+{
+	cam_rcg_set(base, cmd_reg, 0u, 0u, name);
+}
+
+static bool
+cam_pll0_enable(vm_offset_t camcc)
+{
+	uint32_t mode = cam_rd(camcc + 0x00u);
+	uint32_t opmode = cam_rd(camcc + 0x38u);
+
+	if ((opmode & 1u) && (mode & 1u)) {
+		printf("CAM: CAM_CC_PLL0 already enabled (mode=%#x status=%#x)\n",
+		    (unsigned)mode, (unsigned)cam_rd(camcc + 0x30u));
+		return true;
+	}
+
+	/* SM8150 cam_cc_pll0 (Trion Alpha PLL @ CAM_CC + 0x0: 1200MHz, even=600MHz, odd=400MHz) */
+	cam_wr(camcc + 0x04u, 0x3eu);        /* L_VAL */
+	cam_wr(camcc + 0x08u, 0x44u);        /* CAL_L_VAL = TRION_PLL_CAL_VAL */
+	cam_wr(camcc + 0x40u, 0x8000u);      /* ALPHA_VAL */
+	cam_wr(camcc + 0x18u, 0x20485699u);  /* CONFIG_CTL */
+	cam_wr(camcc + 0x1cu, 0x00002267u);  /* CONFIG_CTL_U */
+	cam_wr(camcc + 0x20u, 0x00000024u);  /* CONFIG_CTL_U1 */
+	cam_wr(camcc + 0x0cu, 0x00003100u);  /* USER_CTL (out_even=/2, out_odd=/3) */
+	cam_wr(camcc + 0x10u, 0x00000805u);  /* USER_CTL_U */
+	cam_wr(camcc + 0x14u, 0x000000d0u);  /* USER_CTL_U1 */
+	cam_wr(camcc + 0x24u, 0u);           /* TEST_CTL */
+	cam_wr(camcc + 0x28u, 0u);           /* TEST_CTL_U */
+	cam_wr(camcc + 0x2cu, 0x20u);        /* TEST_CTL_U1 */
+
+	mode = (mode | (1u << 23)) & ~1u;    /* set PLL_UPDATE_BYPASS, clear PLL_OUTCTRL */
+	cam_wr(camcc + 0x00u, mode);
+	cam_wr(camcc + 0x38u, 0u);           /* OPMODE = PLL_STANDBY */
+	mode |= (1u << 2);                   /* set PLL_RESET_N */
+	cam_wr(camcc + 0x00u, mode);
+	IODelay(10);
+
+	cam_wr(camcc + 0x38u, 1u);           /* OPMODE = PLL_RUN */
+	bool locked = false;
+	for (unsigned i = 0; i < 5000; i++) {
+		if (cam_rd(camcc + 0x00u) & (1u << 31)) { /* PLL_LOCK_DET */
+			locked = true;
+			break;
+		}
+		IODelay(10);
+	}
+	if (locked) {
+		cam_wr(camcc + 0x0cu, cam_rd(camcc + 0x0cu) | 0x7u); /* PLL_OUT_MASK */
+		cam_wr(camcc + 0x00u, cam_rd(camcc + 0x00u) | 0x1u); /* PLL_OUTCTRL */
+	}
+	printf("CAM: CAM_CC_PLL0 %s (mode=%#x status=%#x user_ctl=%#x)\n",
+	    locked ? "LOCKED" : "TIMEOUT",
+	    (unsigned)cam_rd(camcc + 0x00u),
+	    (unsigned)cam_rd(camcc + 0x30u),
+	    (unsigned)cam_rd(camcc + 0x0cu));
+	IOSleep(250);
+	return locked;
 }
 
 static bool
@@ -851,6 +916,88 @@ cam_cci_read_reg16(vm_offset_t cci, uint8_t addr7, uint16_t reg16, uint8_t *out,
 	return cam_cci_read(cci, addr7, out, len);
 }
 
+static int
+cam_cci_write_reg16(vm_offset_t cci, uint8_t addr7, uint16_t reg16, uint8_t val8)
+{
+	uint8_t wb[3] = { (uint8_t)(reg16 >> 8), (uint8_t)(reg16 & 0xffu), val8 };
+
+	return cam_cci_write(cci, addr7, wb, 3);
+}
+
+struct cam_reg16_val8 {
+	uint16_t reg;
+	uint8_t val;
+};
+
+static int
+cam_cci_write_table(vm_offset_t cci, uint8_t addr7, const struct cam_reg16_val8 *tbl, unsigned count)
+{
+	for (unsigned i = 0; i < count; i++) {
+		int err = cam_cci_write_reg16(cci, addr7, tbl[i].reg, tbl[i].val);
+		if (err != 0) {
+			printf("CAM: CCI write_table failed at idx=%u reg=%#x val=%#x err=%d\n",
+			    i, (unsigned)tbl[i].reg, (unsigned)tbl[i].val, err);
+			return err;
+		}
+	}
+	return 0;
+}
+
+static const struct cam_reg16_val8 imx586_init_regs[] = {
+	{ 0x0136u, 0x13u }, { 0x0137u, 0x33u }, { 0x3c7eu, 0x07u }, { 0x3c7fu, 0x08u },
+	{ 0x0111u, 0x02u }, { 0x380cu, 0x00u }, { 0x3c00u, 0x10u }, { 0x3c01u, 0x10u },
+	{ 0x3c02u, 0x10u }, { 0x3c03u, 0x10u }, { 0x3c04u, 0x10u }, { 0x3c05u, 0x01u },
+	{ 0x3c06u, 0x00u }, { 0x3c07u, 0x00u }, { 0x3c08u, 0x03u }, { 0x3c09u, 0xffu },
+	{ 0x3c0au, 0x01u }, { 0x3c0bu, 0x00u }, { 0x3c0cu, 0x00u }, { 0x3c0du, 0x03u },
+	{ 0x3c0eu, 0xffu }, { 0x3c0fu, 0x20u }, { 0x3f88u, 0x00u }, { 0x3f8eu, 0x00u },
+	{ 0x5282u, 0x01u }, { 0x9004u, 0x14u }, { 0x9200u, 0xf4u }, { 0x9201u, 0xa7u },
+	{ 0x9202u, 0xf4u }, { 0x9203u, 0xaau }, { 0x9204u, 0xf4u }, { 0x9205u, 0xadu },
+	{ 0x9206u, 0xf4u }, { 0x9207u, 0xb0u }, { 0x9208u, 0xf4u }, { 0x9209u, 0xb3u },
+	{ 0x920au, 0xb7u }, { 0x920bu, 0x34u }, { 0x920cu, 0xb7u }, { 0x920du, 0x36u },
+	{ 0x920eu, 0xb7u }, { 0x920fu, 0x37u }, { 0x9210u, 0xb7u }, { 0x9211u, 0x38u },
+	{ 0x9212u, 0xb7u }, { 0x9213u, 0x39u }, { 0x9214u, 0xb7u }, { 0x9215u, 0x3au },
+	{ 0x9216u, 0xb7u }, { 0x9217u, 0x3cu }, { 0x9218u, 0xb7u }, { 0x9219u, 0x3du },
+	{ 0x921au, 0xb7u }, { 0x921bu, 0x3eu }, { 0x921cu, 0xb7u }, { 0x921du, 0x3fu },
+	{ 0x921eu, 0x77u }, { 0x921fu, 0x77u }, { 0x9222u, 0xc4u }, { 0x9223u, 0x4bu },
+	{ 0x9224u, 0xc4u }, { 0x9225u, 0x4cu }, { 0x9226u, 0xc4u }, { 0x9227u, 0x4du },
+	{ 0x9810u, 0x14u }, { 0x9814u, 0x14u }, { 0x99b2u, 0x20u }, { 0x99b3u, 0x0fu },
+	{ 0x99b4u, 0x0fu }, { 0x99b5u, 0x0fu }, { 0x99b6u, 0x0fu }, { 0x99e4u, 0x0fu },
+	{ 0x99e5u, 0x0fu }, { 0x99e6u, 0x0fu }, { 0x99e7u, 0x0fu }, { 0x99e8u, 0x0fu },
+	{ 0x99e9u, 0x0fu }, { 0x99eau, 0x0fu }, { 0x99ebu, 0x0fu }, { 0x99ecu, 0x0fu },
+	{ 0x99edu, 0x0fu }, { 0xa569u, 0x06u }, { 0xa679u, 0x20u }, { 0xc020u, 0x01u },
+	{ 0xc61du, 0x00u }, { 0xc625u, 0x00u }, { 0xc638u, 0x03u }, { 0xc63bu, 0x01u },
+	{ 0xe286u, 0x31u }, { 0xe2a6u, 0x32u }, { 0xe2c6u, 0x33u }, { 0x9852u, 0x00u },
+	{ 0x9954u, 0x0fu }, { 0xa7adu, 0x01u }, { 0xa7cbu, 0x01u }, { 0xae09u, 0xffu },
+	{ 0xae0au, 0xffu }, { 0xae12u, 0x58u }, { 0xae13u, 0x58u }, { 0xae15u, 0x10u },
+	{ 0xae16u, 0x10u }, { 0xaf05u, 0x48u }, { 0xb07cu, 0x02u },
+};
+
+static const struct cam_reg16_val8 imx586_mode4_1920x1080_regs[] = {
+	{ 0x0112u, 0x0au }, { 0x0113u, 0x0au }, { 0x0114u, 0x03u }, { 0x0342u, 0x15u },
+	{ 0x0343u, 0x00u }, { 0x0340u, 0x04u }, { 0x0341u, 0x76u }, { 0x0344u, 0x00u },
+	{ 0x0345u, 0x00u }, { 0x0346u, 0x03u }, { 0x0347u, 0x48u }, { 0x0348u, 0x1fu },
+	{ 0x0349u, 0x3fu }, { 0x034au, 0x14u }, { 0x034bu, 0x27u }, { 0x0220u, 0x62u },
+	{ 0x0222u, 0x01u }, { 0x0900u, 0x01u }, { 0x0901u, 0x44u }, { 0x0902u, 0x08u },
+	{ 0x3140u, 0x00u }, { 0x3246u, 0x89u }, { 0x3247u, 0x89u }, { 0x3f15u, 0x00u },
+	{ 0x0401u, 0x00u }, { 0x0404u, 0x00u }, { 0x0405u, 0x10u }, { 0x0408u, 0x00u },
+	{ 0x0409u, 0x28u }, { 0x040au, 0x00u }, { 0x040bu, 0x00u }, { 0x040cu, 0x07u },
+	{ 0x040du, 0x80u }, { 0x040eu, 0x04u }, { 0x040fu, 0x38u }, { 0x034cu, 0x07u },
+	{ 0x034du, 0x80u }, { 0x034eu, 0x04u }, { 0x034fu, 0x38u }, { 0x0301u, 0x05u },
+	{ 0x0303u, 0x04u }, { 0x0305u, 0x02u }, { 0x0306u, 0x00u }, { 0x0307u, 0xc0u },
+	{ 0x030bu, 0x02u }, { 0x030du, 0x06u }, { 0x030eu, 0x01u }, { 0x030fu, 0xc6u },
+	{ 0x0310u, 0x01u }, { 0x3620u, 0x00u }, { 0x3621u, 0x00u }, { 0x3c11u, 0x0cu },
+	{ 0x3c12u, 0x05u }, { 0x3c13u, 0x2cu }, { 0x3f0cu, 0x00u }, { 0x3f14u, 0x00u },
+	{ 0x3f80u, 0x02u }, { 0x3f81u, 0x67u }, { 0x3f8cu, 0x02u }, { 0x3f8du, 0x44u },
+	{ 0x3ff8u, 0x00u }, { 0x3ff9u, 0x00u }, { 0x3ffeu, 0x01u }, { 0x3fffu, 0x90u },
+	{ 0x0202u, 0x04u }, { 0x0203u, 0x46u }, { 0x0224u, 0x01u }, { 0x0225u, 0xf4u },
+	{ 0x3fe0u, 0x01u }, { 0x3fe1u, 0xf4u }, { 0x0204u, 0x00u }, { 0x0205u, 0x70u },
+	{ 0x0216u, 0x00u }, { 0x0217u, 0x70u }, { 0x0218u, 0x01u }, { 0x0219u, 0x00u },
+	{ 0x020eu, 0x01u }, { 0x020fu, 0x00u }, { 0x0210u, 0x01u }, { 0x0211u, 0x00u },
+	{ 0x0212u, 0x01u }, { 0x0213u, 0x00u }, { 0x0214u, 0x01u }, { 0x0215u, 0x00u },
+	{ 0x3fe2u, 0x00u }, { 0x3fe3u, 0x70u }, { 0x3fe4u, 0x01u }, { 0x3fe5u, 0x00u },
+	{ 0x3e20u, 0x01u }, { 0x3e3bu, 0x00u }, { 0x4434u, 0x00u }, { 0x4435u, 0xf8u },
+};
+
 static vm_offset_t cam_frame_va;
 static uint64_t cam_frame_pa;
 static vm_size_t cam_frame_alloc_size;
@@ -897,6 +1044,7 @@ cam_reserve_dma_buf(void)
 		vm_size_t sz;
 		uint32_t w, h, stride;
 	} candidates[] = {
+		{ 3u * 1024u * 1024u, 640u, 480u, 800u },
 		{ 512u * 1024u, 640u, 480u, 800u },
 		{ 128u * 1024u, 320u, 240u, 400u },
 	};
@@ -952,17 +1100,358 @@ cam_reserve_dma_buf(void)
 }
 
 static void
-cam_stage_c1b_tpg(vm_offset_t camcc)
+cam_vfe_reset_and_arm_wm0(vm_offset_t vfe, uint32_t dma_iova, vm_size_t bytes)
 {
-	uint32_t c1b_step = 4u;
+	printf("CAM: C1b resetting IFE_LITE_0...\n");
+	IOSleep(250);
+	cam_wr(vfe + VFE_IRQ_CLEAR_0, 0xffffffffu);
+	cam_wr(vfe + VFE_IRQ_CLEAR_1, 0xffffffffu);
+	cam_wr(vfe + VFE_IRQ_CMD, 1u);
+	cam_wr(vfe + VFE_IRQ_MASK_0, 1u << 31);
+	__asm__ volatile ("dsb sy" : : : "memory");
+	cam_wr(vfe + VFE_GLOBAL_RESET_CMD, 0x3f9fu);
+	bool vfe_rst_ok = false;
+	for (unsigned i = 0; i < 20000; i++) {
+		if (cam_rd(vfe + VFE_IRQ_STATUS_0) & (1u << 31)) {
+			vfe_rst_ok = true;
+			break;
+		}
+		IODelay(1);
+	}
+	printf("CAM: IFE_LITE_0 reset %s (irq0=%#x)\n",
+	    vfe_rst_ok ? "OK" : "TIMEOUT", (unsigned)cam_rd(vfe + VFE_IRQ_STATUS_0));
+	cam_wr(vfe + VFE_IRQ_CLEAR_0, 0xffffffffu);
+	cam_wr(vfe + VFE_IRQ_CLEAR_1, 0xffffffffu);
+	cam_wr(vfe + VFE_IRQ_CMD, 1u);
+	cam_wr(vfe + VFE_IRQ_MASK_0, 0xffffffffu);
+	cam_wr(vfe + VFE_IRQ_MASK_1, 0xffffffffu);
+	cam_wr(vfe + VFE_BUS_IRQ_CLEAR(0), 0xffffffffu);
+	cam_wr(vfe + VFE_BUS_IRQ_CLEAR(1), 0xffffffffu);
+	cam_wr(vfe + VFE_BUS_IRQ_CLEAR(2), 0xffffffffu);
+	cam_wr(vfe + VFE_BUS_IRQ_CLEAR_GLOBAL, 1u);
+	cam_wr(vfe + VFE_BUS_IRQ_MASK(0), 0xffffffffu);
+	cam_wr(vfe + VFE_BUS_IRQ_MASK(1), 0xffffffffu);
+
+	cam_wr(vfe + VFE_BUS_WM_DEBUG_STATUS_CFG, (1u << 1) | (1u << 7));
+	cam_wr(vfe + VFE_BUS_ADDR_SYNC_FRAME_HDR, 0u);
+	cam_wr(vfe + VFE_BUS_CGC_OVD, 0xfffffu);
+	cam_wr(vfe + VFE_BUS_TEST_BUS_CTRL, 0u);
+	cam_wr(vfe + VFE_BUS_ADDR_SYNC_NO_SYNC, 0x00ffffffu);
+	cam_wr(vfe + VFE_BUS_COMP_GRP_0, 1u);
+	cam_wr(vfe + VFE_BUS_WM0_BURST_LIMIT, 0xfu);
+	cam_wr(vfe + VFE_BUS_WM0_BUF_WIDTH_CFG, 0xff01u);
+	cam_wr(vfe + VFE_BUS_WM0_BUF_HEIGHT_CFG, 0u);
+	cam_wr(vfe + VFE_BUS_WM0_PACKER_CFG, 0u);
+	cam_wr(vfe + VFE_BUS_WM0_STRIDE, 0xff01u);
+	cam_wr(vfe + VFE_BUS_WM0_IMAGE_ADDR, dma_iova);
+	cam_wr(vfe + VFE_BUS_WM0_IMAGE_ADDR_OFF, 0u);
+	cam_wr(vfe + VFE_BUS_WM0_FRAME_INC, (uint32_t)bytes);
+	cam_wr(vfe + VFE_BUS_WM0_CFG, 1u | (1u << 1)); /* EN | MODE_MIPI_RAW */
+	__asm__ volatile ("dsb sy" : : : "memory");
+	cam_wr(vfe + VFE_REG_UPDATE_CMD, 0x2u);        /* REG_UPDATE_RDI(0) */
+	__asm__ volatile ("dsb sy" : : : "memory");
+	printf("CAM: C1b IFE_LITE_0 WM0 armed iova=%#x bytes=%lu\n",
+	    (unsigned)dma_iova, (unsigned long)bytes);
+	IOSleep(250);
+}
+
+static void
+cam_csid_reset_and_arm_rdi0(vm_offset_t csid, bool enable_tpg, uint32_t w, uint32_t h)
+{
+	printf("CAM: C1b resetting CSID_LITE_0 (tpg=%d %ux%u)...\n",
+	    enable_tpg ? 1 : 0, (unsigned)w, (unsigned)h);
+	IOSleep(250);
+	cam_wr(csid + CSID_TOP_IRQ_CLEAR, 1u);
+	cam_wr(csid + CSID_IRQ_CMD, 1u);
+	cam_wr(csid + CSID_TOP_IRQ_MASK, 1u);
+	cam_wr(csid + CSID_IRQ_CMD, 1u);
+	cam_wr(csid + CSID_RST_STROBES, 0x1eu);
+	bool csid_rst_ok = false;
+	for (unsigned i = 0; i < 20000; i++) {
+		if (cam_rd(csid + CSID_TOP_IRQ_STATUS) & 1u) {
+			csid_rst_ok = true;
+			break;
+		}
+		IODelay(1);
+	}
+	printf("CAM: CSID_LITE_0 reset %s (top_irq=%#x)\n",
+	    csid_rst_ok ? "OK" : "TIMEOUT", (unsigned)cam_rd(csid + CSID_TOP_IRQ_STATUS));
+	cam_wr(csid + CSID_TOP_IRQ_CLEAR, 0xffffffffu);
+	cam_wr(csid + CSID_RX_IRQ_CLEAR, 0xffffffffu);
+	cam_wr(csid + CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
+	cam_wr(csid + CSID_RDI0_IRQ_MASK, 0xffffffffu);
+	cam_wr(csid + CSID_IRQ_CMD, 1u);
+
+	if (enable_tpg) {
+		/* TPG: VC=0, one-shot, 2 frames, Color Bars (payload_mode=8), RAW10 DT=0x2b */
+		cam_wr(csid + CSID_TPG_VC_CFG0, (1u << 10) | (2u << 16));
+		cam_wr(csid + CSID_TPG_VC_CFG1, (0x740u << 0) | (0x3ffu << 12));
+		cam_wr(csid + CSID_TPG_LFSR_SEED, 0x12345678u);
+		cam_wr(csid + CSID_TPG_DT0_CFG0, ((h & 0x1fffu) << 0) | ((w & 0x1fffu) << 16));
+		cam_wr(csid + CSID_TPG_DT0_CFG1, 0x2bu);
+		cam_wr(csid + CSID_TPG_DT0_CFG2, (8u << 0) | (0xbeu << 4) | (2u << 16));
+		cam_wr(csid + CSID_TPG_COLOR_BARS_CFG, 0u);
+		cam_wr(csid + CSID_TPG_COLOR_BOX_CFG, 0u);
+	} else {
+		cam_wr(csid + CSID_TPG_CTRL, 0u);
+	}
+
+	/* RDI0 payload-only + RX_CFG (4-lane 0x3210, PHY0) + RESUME */
+	uint32_t rdi_cfg0 = (1u << 0) | (1u << 1) | (1u << 2) | (0xfu << 12) | (0x2bu << 16);
+	cam_wr(csid + CSID_RDI0_CFG0, rdi_cfg0);
+	cam_wr(csid + CSID_RDI0_CFG1, 2u);
+	cam_wr(csid + CSID_RDI0_FRM_DROP_PER, 1u);
+	cam_wr(csid + CSID_RDI0_FRM_DROP_PAT, 0u);
+	cam_wr(csid + CSID_RDI0_IRQ_SUB_PER, 1u);
+	cam_wr(csid + CSID_RDI0_IRQ_SUB_PAT, 0u);
+	cam_wr(csid + CSID_RDI0_PIX_DROP_PER, 1u);
+	cam_wr(csid + CSID_RDI0_PIX_DROP_PAT, 0u);
+	cam_wr(csid + CSID_RDI0_LINE_DROP_PER, 1u);
+	cam_wr(csid + CSID_RDI0_LINE_DROP_PAT, 0u);
+	cam_wr(csid + CSID_RDI0_CTRL, 0u);
+	cam_wr(csid + CSID_RDI0_CFG0, rdi_cfg0 | (1u << 31));
+	cam_wr(csid + CSID_CSI2_RX_CFG0, 0x00032103u); /* 4 lanes, DL0..DL3 = 0,1,2,3, PHY0 */
+	cam_wr(csid + CSID_CSI2_RX_CFG1, (1u << 0) | (1u << 6));
+	cam_wr(csid + CSID_RDI0_CTRL, 1u);
+	__asm__ volatile ("dsb sy" : : : "memory");
+}
+
+static void
+cam_log_capture_stats(const char *tag, vm_offset_t vfe, vm_offset_t csid,
+    uint32_t b0, uint32_t b1, vm_size_t bytes)
+{
+	uint32_t v0 = cam_rd(vfe + VFE_IRQ_STATUS_0);
+	uint32_t v1 = cam_rd(vfe + VFE_IRQ_STATUS_1);
+	uint32_t viol = cam_rd(vfe + VFE_VIOLATION_STATUS);
+	uint32_t ws0 = cam_rd(vfe + VFE_BUS_WM0_STATUS0);
+	uint32_t ws1 = cam_rd(vfe + VFE_BUS_WM0_STATUS1);
+	uint32_t c_rdi_st = cam_rd(csid + CSID_RDI0_STATUS);
+	uint32_t c_rdi_irq = cam_rd(csid + CSID_RDI0_IRQ_STATUS);
+	uint32_t c_rx_irq = cam_rd(csid + CSID_RX_IRQ_STATUS);
+	uint32_t c_bytes = cam_rd(csid + CSID_RDI0_BYTE_CNTR_PING);
+	uint32_t c_fm0 = cam_rd(csid + CSID_RDI0_FMT_MEAS0);
+	uint32_t c_fm1 = cam_rd(csid + CSID_RDI0_FMT_MEAS1);
+	uint32_t c_fm2 = cam_rd(csid + CSID_RDI0_FMT_MEAS2);
+	uint32_t sm_fsr = 0, sm_far0 = 0, sm_far1 = 0, sm_fsyn = 0;
+	sweet_smmu_read_fault(&sm_fsr, &sm_far0, &sm_far1, &sm_fsyn);
+
+	const uint8_t *p = (const uint8_t *)cam_frame_va;
+	const uint8_t *m = p + (bytes / 2u);
+	uint32_t changed = 0, nonzero = 0;
+	for (vm_size_t i = 0; i < bytes; i++) {
+		if (p[i] != 0x5au) {
+			changed++;
+		}
+		if (p[i] != 0x00u) {
+			nonzero++;
+		}
+	}
+	printf("CAM: %s VFE irq0=%#x irq1=%#x viol=%#x bus0=%#x bus1=%#x wm0=%#x/%#x\n",
+	    tag, (unsigned)v0, (unsigned)v1, (unsigned)viol, (unsigned)b0, (unsigned)b1,
+	    (unsigned)ws0, (unsigned)ws1);
+	printf("CAM: %s SMMU fsr=%#x far=%#x_%08x fsynr0=%#x\n",
+	    tag, (unsigned)sm_fsr, (unsigned)sm_far1, (unsigned)sm_far0, (unsigned)sm_fsyn);
+	printf("CAM: %s CSID rx_irq=%#x rdi_irq=%#x rdi_st=%#x byte_cntr=%u fm=%#x/%#x/%#x\n",
+	    tag, (unsigned)c_rx_irq, (unsigned)c_rdi_irq, (unsigned)c_rdi_st, (unsigned)c_bytes,
+	    (unsigned)c_fm0, (unsigned)c_fm1, (unsigned)c_fm2);
+	printf("CAM: %s DMA changed=%u nonzero=%u/%lu bytes; first16=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+	    tag, (unsigned)changed, (unsigned)nonzero, (unsigned long)bytes,
+	    p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
+	    p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+	printf("CAM: %s mid16=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+	    tag, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+	    m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+}
+
+static void
+cam_csiphy0_config_2ph(vm_offset_t csiphy, uint32_t settle_cnt)
+{
+	/* CSIPHY v1.1 reset sequence (cam_csiphy_1_1_hwreg.h) */
+	cam_wr(csiphy + 0x0814u, 0x00u);
+	IOSleep(5);
+	cam_wr(csiphy + 0x0818u, 0x00u);
+	cam_wr(csiphy + 0x081cu, 0x00u);
+	cam_wr(csiphy + 0x0800u, 0x01u);
+	IOSleep(1);
+	cam_wr(csiphy + 0x0800u, 0x00u);
+
+	/* Common 2-phase 4-lane setup: lane_enable=0xd5, skip 0x081c=0x72 (3-phase only) */
+	cam_wr(csiphy + 0x0814u, 0xd5u);
+	cam_wr(csiphy + 0x0818u, 0x01u);
+	cam_wr(csiphy + 0x081cu, 0x02u);
+	cam_wr(csiphy + 0x0800u, 0x01u);
+	IOSleep(1);
+	cam_wr(csiphy + 0x0800u, 0x00u);
+
+	/* 4 data lanes + clock lane verbatim from csiphy_2ph_v1_1_reg (DL0, CLK, DL1, DL2, DL3) */
+	static const uint16_t lane_bases[5] = { 0x0000u, 0x0700u, 0x0200u, 0x0400u, 0x0600u };
+	for (unsigned i = 0; i < 5; i++) {
+		uint16_t lb = lane_bases[i];
+		bool is_clk = (i == 1u);
+
+		cam_wr(csiphy + lb + 0x04u, 0x0cu);
+		cam_wr(csiphy + lb + 0x2cu, 0x01u);
+		cam_wr(csiphy + lb + 0x34u, 0x0fu);
+		cam_wr(csiphy + lb + 0x1cu, 0x0au);
+		cam_wr(csiphy + lb + 0x14u, 0x60u);
+		if (is_clk) {
+			cam_wr(csiphy + lb + 0x28u, 0x04u);
+		}
+		cam_wr(csiphy + lb + 0x3cu, 0xb8u);
+		cam_wr(csiphy + lb + 0x00u, is_clk ? 0x80u : 0x90u);
+		cam_wr(csiphy + lb + 0x08u, settle_cnt & 0xffu);
+		if (is_clk) {
+			cam_wr(csiphy + lb + 0x0cu, 0xa5u);
+		}
+		cam_wr(csiphy + lb + 0x10u, 0x52u);
+		cam_wr(csiphy + lb + 0x38u, is_clk ? 0x1fu : 0xfeu);
+		cam_wr(csiphy + lb + 0x60u, 0x00u);
+		cam_wr(csiphy + lb + 0x64u, 0x7fu);
+	}
+
+	/* Clear and unmask CSIPHY0 v1.1 IRQ registers */
+	static const uint8_t irq_masks[11] = {
+		0xffu, 0xffu, 0xfbu, 0xffu, 0x7fu, 0xffu, 0xffu, 0xefu, 0xffu, 0xffu, 0xffu
+	};
+	for (unsigned i = 0; i < 11; i++) {
+		cam_wr(csiphy + 0x0858u + 4u * i, 0xffu);
+		cam_wr(csiphy + 0x082cu + 4u * i, irq_masks[i]);
+	}
+	cam_wr(csiphy + 0x0828u, 0x01u);
+	__asm__ volatile ("dsb sy" : : : "memory");
+	printf("CAM: CSIPHY0 2ph 4-lane configured (settle=%#x 0x814=%#x 0x818=%#x 0x81c=%#x 0x708=%#x)\n",
+	    (unsigned)(settle_cnt & 0xffu),
+	    (unsigned)cam_rd(csiphy + 0x0814u), (unsigned)cam_rd(csiphy + 0x0818u),
+	    (unsigned)cam_rd(csiphy + 0x081cu), (unsigned)cam_rd(csiphy + 0x0708u));
+	IOSleep(250);
+}
+
+static void
+cam_stage_c1b2_imx586(vm_offset_t camcc, vm_offset_t cci, vm_offset_t reset_va,
+    vm_offset_t vfe, vm_offset_t csid, vm_offset_t csiphy, uint32_t dma_iova)
+{
+	uint32_t sensor_tpg = 0u, settle = 0x18u, gain = 0x0200u;
+	const uint32_t w = 1920u, h = 1080u, stride = 2400u;
+	const vm_size_t bytes = (vm_size_t)stride * (vm_size_t)h; /* 2,592,000 bytes */
+
+	PE_parse_boot_argn("raphael_cam_sensor_tpg", &sensor_tpg, sizeof(sensor_tpg));
+	PE_parse_boot_argn("raphael_cam_settle", &settle, sizeof(settle));
+	PE_parse_boot_argn("raphael_cam_gain", &gain, sizeof(gain));
+
+	if (cam_frame_alloc_size < bytes || cci == 0 || reset_va == 0 || csiphy == 0) {
+		printf("CAM: C1b-2 aborted — missing prereqs (alloc=%lu need=%lu cci=%p reset=%p csiphy=%p)\n",
+		    (unsigned long)cam_frame_alloc_size, (unsigned long)bytes,
+		    (void *)cci, (void *)reset_va, (void *)csiphy);
+		return;
+	}
+
+	printf("CAM: Stage C1b-2 starting (IMX586 1920x1080 RAW10 sensor_tpg=%u settle=%#x gain=%#x)...\n",
+	    (unsigned)sensor_tpg, (unsigned)settle, (unsigned)gain);
+	IOSleep(250);
+
+	if (!cam_pll0_enable(camcc)) {
+		printf("CAM: C1b-2 aborted — CAM_CC_PLL0 failed to lock\n");
+		return;
+	}
+	cam_rcg_set(camcc, CAM_CC_CAMNOC_AXI_RCGR, 2u, 7u, "cam_cc_camnoc_axi_src");
+	cam_rcg_set(camcc, CAM_CC_CSI0PHYTIMER_RCGR, 2u, 3u, "cam_cc_csi0phytimer_src");
+	cam_rcg_set(camcc, CAM_CC_CPHY_RX_RCGR, 3u, 1u, "cam_cc_cphy_rx_src");
+	cam_rcg_set(camcc, CAM_CC_IFE_LITE_0_RCGR, 3u, 1u, "cam_cc_ife_lite_0_src");
+	cam_rcg_set(camcc, CAM_CC_IFE_LITE_0_CSID_RCGR, 3u, 1u, "cam_cc_ife_lite_0_csid_src");
+	IOSleep(250);
+
+	cam_csiphy0_config_2ph(csiphy, settle);
+
+	memset((void *)cam_frame_va, 0x5a, bytes);
+	sweet_dma_sync_va((const void *)cam_frame_va, bytes);
+	cam_vfe_reset_and_arm_wm0(vfe, dma_iova, bytes);
+	cam_csid_reset_and_arm_rdi0(csid, false, w, h);
+
+	printf("CAM: C1b-2 releasing IMX586 reset and programming init + Mode4 (1920x1080)...\n");
+	IOSleep(250);
+	cam_tlmm_pin_cfg(reset_va, 28, 0, 0, 0, true, true);
+	IOSleep(5);
+
+	uint8_t id16[2] = { 0 };
+	int idr = cam_cci_read_reg16(cci, 0x1au, 0x0016u, id16, 2);
+	printf("CAM: C1b-2 IMX586 id check=%d [0x%02x%02x]\n", idr, id16[0], id16[1]);
+	if (idr != 0) {
+		cam_tlmm_pin_cfg(reset_va, 28, 0, 0, 0, true, false);
+		printf("CAM: C1b-2 aborted — IMX586 CCI read failed\n");
+		return;
+	}
+
+	if (cam_cci_write_table(cci, 0x1au, imx586_init_regs,
+	    (unsigned)(sizeof(imx586_init_regs) / sizeof(imx586_init_regs[0]))) != 0 ||
+	    cam_cci_write_table(cci, 0x1au, imx586_mode4_1920x1080_regs,
+	    (unsigned)(sizeof(imx586_mode4_1920x1080_regs) / sizeof(imx586_mode4_1920x1080_regs[0]))) != 0) {
+		cam_tlmm_pin_cfg(reset_va, 28, 0, 0, 0, true, false);
+		printf("CAM: C1b-2 aborted — IMX586 register table write failed\n");
+		return;
+	}
+
+	cam_cci_write_reg16(cci, 0x1au, 0x0204u, (uint8_t)((gain >> 8) & 0xffu));
+	cam_cci_write_reg16(cci, 0x1au, 0x0205u, (uint8_t)(gain & 0xffu));
+	if (sensor_tpg != 0u) {
+		cam_cci_write_reg16(cci, 0x1au, 0x0601u, 0x02u); /* IMX586 internal color bars */
+	} else {
+		cam_cci_write_reg16(cci, 0x1au, 0x0601u, 0x00u);
+	}
+
+	printf("CAM: C1b-2 IMX586 STREAM ON (0x0100=0x01)...\n");
+	IOSleep(250);
+	int son = cam_cci_write_reg16(cci, 0x1au, 0x0100u, 0x01u);
+	if (son != 0) {
+		cam_tlmm_pin_cfg(reset_va, 28, 0, 0, 0, true, false);
+		printf("CAM: C1b-2 aborted — stream on failed err=%d\n", son);
+		return;
+	}
+
+	uint32_t b0 = 0, b1 = 0;
+	for (unsigned i = 0; i < 100; i++) {
+		IOSleep(10);
+		b0 = cam_rd(vfe + VFE_BUS_IRQ_STATUS(0));
+		b1 = cam_rd(vfe + VFE_BUS_IRQ_STATUS(1));
+		if ((b0 & (1u << 5)) || (b1 & 1u)) {
+			break;
+		}
+	}
+
+	cam_cci_write_reg16(cci, 0x1au, 0x0100u, 0x00u); /* Stream OFF */
+	cam_wr(vfe + VFE_BUS_WM0_CFG, 0u);
+	cam_tlmm_pin_cfg(reset_va, 28, 0, 0, 0, true, false);
+	sweet_dma_sync_va((const void *)cam_frame_va, bytes);
+
+	printf("CAM: C1b-2 CSIPHY0 irq 8b0=%#x 8b4=%#x 8b8=%#x 8bc=%#x\n",
+	    (unsigned)cam_rd(csiphy + 0x08b0u), (unsigned)cam_rd(csiphy + 0x08b4u),
+	    (unsigned)cam_rd(csiphy + 0x08b8u), (unsigned)cam_rd(csiphy + 0x08bcu));
+	cam_log_capture_stats("C1b-2", vfe, csid, b0, b1, bytes);
+
+	const uint8_t *p = (const uint8_t *)cam_frame_va;
+	for (vm_size_t i = 0; i < bytes; i++) {
+		if (p[i] != 0x5au) {
+			cam_frame_w = w;
+			cam_frame_h = h;
+			cam_frame_stride = stride;
+			cam_frame_ready = true;
+			break;
+		}
+	}
+}
+
+static void
+cam_stage_c1b_tpg(vm_offset_t camcc, vm_offset_t cci, vm_offset_t reset_va)
+{
+	uint32_t c1b_step = 4u, mode = 1u;
 
 	PE_parse_boot_argn("raphael_cam_c1b_step", &c1b_step, sizeof(c1b_step));
+	PE_parse_boot_argn("raphael_cam_mode", &mode, sizeof(mode));
 	if (camcc == 0) {
 		printf("CAM: C1b aborted — camcc unmapped\n");
 		return;
 	}
-	printf("CAM: Stage C1b-1 starting (CSIPHY0 + CSID_LITE_0 TPG + IFE_LITE_0 DMA, c1b_step=%u)...\n",
-	    (unsigned)c1b_step);
+	printf("CAM: Stage C1b-1 starting (CSIPHY0 + CSID_LITE_0 TPG + IFE_LITE_0 DMA, c1b_step=%u mode=%u)...\n",
+	    (unsigned)c1b_step, (unsigned)mode);
 	IOSleep(250);
 
 	cam_rcg_xo(camcc, CAM_CC_CSI0PHYTIMER_RCGR, "cam_cc_csi0phytimer_src");
@@ -1058,121 +1547,18 @@ cam_stage_c1b_tpg(vm_offset_t camcc)
 	    (unsigned)cam_frame_w, (unsigned)cam_frame_h);
 	IOSleep(250);
 
-	/* 1. Reset & arm IFE_LITE_0 WM0 (RDI0) */
-	printf("CAM: C1b resetting IFE_LITE_0...\n");
-	IOSleep(250);
-	cam_wr(vfe + VFE_IRQ_CLEAR_0, 0xffffffffu);
-	cam_wr(vfe + VFE_IRQ_CLEAR_1, 0xffffffffu);
-	cam_wr(vfe + VFE_IRQ_CMD, 1u);
-	cam_wr(vfe + VFE_IRQ_MASK_0, 1u << 31);
-	__asm__ volatile ("dsb sy" : : : "memory");
-	cam_wr(vfe + VFE_GLOBAL_RESET_CMD, 0x3f9fu);
-	bool vfe_rst_ok = false;
-	for (unsigned i = 0; i < 20000; i++) {
-		if (cam_rd(vfe + VFE_IRQ_STATUS_0) & (1u << 31)) {
-			vfe_rst_ok = true;
-			break;
-		}
-		IODelay(1);
-	}
-	printf("CAM: IFE_LITE_0 reset %s (irq0=%#x)\n",
-	    vfe_rst_ok ? "OK" : "TIMEOUT", (unsigned)cam_rd(vfe + VFE_IRQ_STATUS_0));
-	cam_wr(vfe + VFE_IRQ_CLEAR_0, 0xffffffffu);
-	cam_wr(vfe + VFE_IRQ_CLEAR_1, 0xffffffffu);
-	cam_wr(vfe + VFE_IRQ_CMD, 1u);
-	cam_wr(vfe + VFE_IRQ_MASK_0, 0xffffffffu);
-	cam_wr(vfe + VFE_IRQ_MASK_1, 0xffffffffu);
-	cam_wr(vfe + VFE_BUS_IRQ_CLEAR(0), 0xffffffffu);
-	cam_wr(vfe + VFE_BUS_IRQ_CLEAR(1), 0xffffffffu);
-	cam_wr(vfe + VFE_BUS_IRQ_CLEAR(2), 0xffffffffu);
-	cam_wr(vfe + VFE_BUS_IRQ_CLEAR_GLOBAL, 1u);
-	cam_wr(vfe + VFE_BUS_IRQ_MASK(0), 0xffffffffu);
-	cam_wr(vfe + VFE_BUS_IRQ_MASK(1), 0xffffffffu);
-
-	cam_wr(vfe + VFE_BUS_WM_DEBUG_STATUS_CFG, (1u << 1) | (1u << 7));
-	cam_wr(vfe + VFE_BUS_ADDR_SYNC_FRAME_HDR, 0u);
-	cam_wr(vfe + VFE_BUS_CGC_OVD, 0xfffffu);
-	cam_wr(vfe + VFE_BUS_TEST_BUS_CTRL, 0u);
-	cam_wr(vfe + VFE_BUS_ADDR_SYNC_NO_SYNC, 0x00ffffffu);
-	cam_wr(vfe + VFE_BUS_COMP_GRP_0, 1u);
-	cam_wr(vfe + VFE_BUS_WM0_BURST_LIMIT, 0xfu);
-	cam_wr(vfe + VFE_BUS_WM0_BUF_WIDTH_CFG, 0xff01u);
-	cam_wr(vfe + VFE_BUS_WM0_BUF_HEIGHT_CFG, 0u);
-	cam_wr(vfe + VFE_BUS_WM0_PACKER_CFG, 0u);
-	cam_wr(vfe + VFE_BUS_WM0_STRIDE, 0xff01u);
-	cam_wr(vfe + VFE_BUS_WM0_IMAGE_ADDR, dma_iova);
-	cam_wr(vfe + VFE_BUS_WM0_IMAGE_ADDR_OFF, 0u);
-	cam_wr(vfe + VFE_BUS_WM0_FRAME_INC, (uint32_t)bytes);
-	cam_wr(vfe + VFE_BUS_WM0_CFG, 1u | (1u << 1)); /* EN | MODE_MIPI_RAW */
-	__asm__ volatile ("dsb sy" : : : "memory");
-	cam_wr(vfe + VFE_REG_UPDATE_CMD, 0x2u);        /* REG_UPDATE_RDI(0) */
-	__asm__ volatile ("dsb sy" : : : "memory");
-	printf("CAM: C1b IFE_LITE_0 WM0 armed iova=%#x bytes=%lu\n",
-	    (unsigned)dma_iova, (unsigned long)bytes);
-	IOSleep(250);
-
+	cam_vfe_reset_and_arm_wm0(vfe, dma_iova, bytes);
 	if (c1b_step < 3u) {
 		printf("CAM: C1b stopped after c1b_step 2 (IFE_LITE_0 WM0 armed)\n");
 		return;
 	}
 
-	/* 2. Reset & start CSID_LITE_0 TPG (RAW10 color bars) -> RDI0 */
-	printf("CAM: C1b resetting CSID_LITE_0...\n");
-	IOSleep(250);
-	cam_wr(csid + CSID_TOP_IRQ_CLEAR, 1u);
-	cam_wr(csid + CSID_IRQ_CMD, 1u);
-	cam_wr(csid + CSID_TOP_IRQ_MASK, 1u);
-	cam_wr(csid + CSID_IRQ_CMD, 1u);
-	cam_wr(csid + CSID_RST_STROBES, 0x1eu);
-	bool csid_rst_ok = false;
-	for (unsigned i = 0; i < 20000; i++) {
-		if (cam_rd(csid + CSID_TOP_IRQ_STATUS) & 1u) {
-			csid_rst_ok = true;
-			break;
-		}
-		IODelay(1);
-	}
-	printf("CAM: CSID_LITE_0 reset %s (top_irq=%#x)\n",
-	    csid_rst_ok ? "OK" : "TIMEOUT", (unsigned)cam_rd(csid + CSID_TOP_IRQ_STATUS));
-	cam_wr(csid + CSID_TOP_IRQ_CLEAR, 0xffffffffu);
-	cam_wr(csid + CSID_RX_IRQ_CLEAR, 0xffffffffu);
-	cam_wr(csid + CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
-	cam_wr(csid + CSID_RDI0_IRQ_MASK, 0xffffffffu);
-	cam_wr(csid + CSID_IRQ_CMD, 1u);
-
+	cam_csid_reset_and_arm_rdi0(csid, true, cam_frame_w, cam_frame_h);
 	if (c1b_step < 4u) {
 		printf("CAM: C1b stopped after c1b_step 3 (CSID_LITE_0 reset)\n");
 		return;
 	}
 
-	/* TPG: VC=0, one-shot, 2 frames, Color Bars (mode 8 -> 7), RAW10 DT=0x2b */
-	cam_wr(csid + CSID_TPG_VC_CFG0, (1u << 10) | (2u << 16));
-	cam_wr(csid + CSID_TPG_VC_CFG1, (0x740u << 0) | (0x3ffu << 12));
-	cam_wr(csid + CSID_TPG_LFSR_SEED, 0x12345678u);
-	cam_wr(csid + CSID_TPG_DT0_CFG0, ((cam_frame_h & 0x1fffu) << 0) | ((cam_frame_w & 0x1fffu) << 16));
-	cam_wr(csid + CSID_TPG_DT0_CFG1, 0x2bu);
-	cam_wr(csid + CSID_TPG_DT0_CFG2, (7u << 0) | (0xbeu << 4) | (2u << 16));
-	cam_wr(csid + CSID_TPG_COLOR_BARS_CFG, 0u);
-	cam_wr(csid + CSID_TPG_COLOR_BOX_CFG, 0u);
-
-	/* RDI0 payload-only + RX_CFG + RESUME + TPG start */
-	uint32_t rdi_cfg0 = (1u << 0) | (1u << 1) | (1u << 2) | (0xfu << 12) | (0x2bu << 16);
-	cam_wr(csid + CSID_RDI0_CFG0, rdi_cfg0);
-	cam_wr(csid + CSID_RDI0_CFG1, 2u);
-	cam_wr(csid + CSID_RDI0_FRM_DROP_PER, 1u);
-	cam_wr(csid + CSID_RDI0_FRM_DROP_PAT, 0u);
-	cam_wr(csid + CSID_RDI0_IRQ_SUB_PER, 1u);
-	cam_wr(csid + CSID_RDI0_IRQ_SUB_PAT, 0u);
-	cam_wr(csid + CSID_RDI0_PIX_DROP_PER, 1u);
-	cam_wr(csid + CSID_RDI0_PIX_DROP_PAT, 0u);
-	cam_wr(csid + CSID_RDI0_LINE_DROP_PER, 1u);
-	cam_wr(csid + CSID_RDI0_LINE_DROP_PAT, 0u);
-	cam_wr(csid + CSID_RDI0_CTRL, 0u);
-	cam_wr(csid + CSID_RDI0_CFG0, rdi_cfg0 | (1u << 31));
-	cam_wr(csid + CSID_CSI2_RX_CFG0, 3u);
-	cam_wr(csid + CSID_CSI2_RX_CFG1, (1u << 0) | (1u << 6));
-	cam_wr(csid + CSID_RDI0_CTRL, 1u);
-	__asm__ volatile ("dsb sy" : : : "memory");
 	printf("CAM: C1b starting CSID TPG -> RDI0 DMA...\n");
 	IOSleep(250);
 	cam_wr(csid + CSID_TPG_CTRL, 1u | (1u << 1) | (1u << 2) | (3u << 4) | (0x64u << 8) | (0xau << 20));
@@ -1190,44 +1576,12 @@ cam_stage_c1b_tpg(vm_offset_t camcc)
 	cam_wr(vfe + VFE_BUS_WM0_CFG, 0u);
 	sweet_dma_sync_va((const void *)cam_frame_va, bytes);
 
-	uint32_t v0 = cam_rd(vfe + VFE_IRQ_STATUS_0);
-	uint32_t v1 = cam_rd(vfe + VFE_IRQ_STATUS_1);
-	uint32_t viol = cam_rd(vfe + VFE_VIOLATION_STATUS);
-	uint32_t ws0 = cam_rd(vfe + VFE_BUS_WM0_STATUS0);
-	uint32_t ws1 = cam_rd(vfe + VFE_BUS_WM0_STATUS1);
-	uint32_t c_rdi_st = cam_rd(csid + CSID_RDI0_STATUS);
-	uint32_t c_rdi_irq = cam_rd(csid + CSID_RDI0_IRQ_STATUS);
-	uint32_t c_rx_irq = cam_rd(csid + CSID_RX_IRQ_STATUS);
-	uint32_t c_bytes = cam_rd(csid + CSID_RDI0_BYTE_CNTR_PING);
-	uint32_t c_fm0 = cam_rd(csid + CSID_RDI0_FMT_MEAS0);
-	uint32_t c_fm1 = cam_rd(csid + CSID_RDI0_FMT_MEAS1);
-	uint32_t c_fm2 = cam_rd(csid + CSID_RDI0_FMT_MEAS2);
-	uint32_t sm_fsr = 0, sm_far0 = 0, sm_far1 = 0, sm_fsyn = 0;
-	sweet_smmu_read_fault(&sm_fsr, &sm_far0, &sm_far1, &sm_fsyn);
-
-	const uint8_t *p = (const uint8_t *)cam_frame_va;
-	const uint8_t *m = p + (bytes / 2u);
-	uint32_t changed = 0;
-	for (vm_size_t i = 0; i < bytes; i++) {
-		if (p[i] != 0x5au) {
-			changed++;
-		}
-	}
-	printf("CAM: C1b VFE irq0=%#x irq1=%#x viol=%#x bus0=%#x bus1=%#x wm0=%#x/%#x\n",
-	    (unsigned)v0, (unsigned)v1, (unsigned)viol, (unsigned)b0, (unsigned)b1, (unsigned)ws0, (unsigned)ws1);
-	printf("CAM: C1b SMMU fsr=%#x far=%#x_%08x fsynr0=%#x\n",
-	    (unsigned)sm_fsr, (unsigned)sm_far1, (unsigned)sm_far0, (unsigned)sm_fsyn);
-	printf("CAM: C1b CSID rx_irq=%#x rdi_irq=%#x rdi_st=%#x byte_cntr=%u fm=%#x/%#x/%#x\n",
-	    (unsigned)c_rx_irq, (unsigned)c_rdi_irq, (unsigned)c_rdi_st, (unsigned)c_bytes,
-	    (unsigned)c_fm0, (unsigned)c_fm1, (unsigned)c_fm2);
-	printf("CAM: C1b DMA changed=%u/%lu bytes; first16=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
-	    (unsigned)changed, (unsigned long)bytes,
-	    p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
-	    p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
-	printf("CAM: C1b mid16=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
-	    m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
-	    m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+	cam_log_capture_stats("C1b", vfe, csid, b0, b1, bytes);
 	cam_frame_ready = true;
+
+	if (mode >= 1u) {
+		cam_stage_c1b2_imx586(camcc, cci, reset_va, vfe, csid, csiphy, dma_iova);
+	}
 }
 
 static void
@@ -1335,7 +1689,7 @@ raphael_cam_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	printf("CAM: Stage C1a probe complete\n");
 	if (max_step >= 6u) {
-		cam_stage_c1b_tpg(camcc);
+		cam_stage_c1b_tpg(camcc, cci, reset_va);
 	}
 }
 
