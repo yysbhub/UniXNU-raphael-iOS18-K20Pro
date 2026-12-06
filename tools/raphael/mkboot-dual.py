@@ -46,6 +46,7 @@ def main():
     p.add_argument("--android-cmdline-file", default=None)
     p.add_argument("--loader", default=None, help="LinuxLoader.efi; boots the Android image from a payload file")
     p.add_argument("--android-boot", default=None, help="Android boot image file for the loader (file= mode)")
+    p.add_argument("--xnu-args-file", default=None, help="Optional file overriding the xnu entry args string")
     p.add_argument("--out", required=True)
     p.add_argument("--title", default="Redmi K20 Pro DualBoot")
     p.add_argument("--ios-title", default="iOS 18.7.8")
@@ -106,7 +107,22 @@ args = "{cmdline}"
         import re
         text = re.sub(r"(?m)^timeout = -?\d+$", f"timeout = {a.timeout}", text)
         text = re.sub(r'(?m)^default = ".*"$', f'default = "{a.default}"', text)
-        text = re.sub(r'(?m)^title = "Redmi K20 Pro - Heartwood"$', f'title = "{a.ios_title}"', text)
+        text = re.sub(
+            r'(?ms)(^\[\[entry\]\]\s*\nid = "xnu"\s*\ntitle = )"[^"]*"',
+            rf'\1"{a.ios_title}"',
+            text,
+            count=1,
+        )
+        if a.xnu_args_file:
+            xnu_args = Path(a.xnu_args_file).read_text().strip()
+            if '"' in xnu_args:
+                raise SystemExit("xnu args contains a quote")
+            text = re.sub(
+                r'(?ms)(^\[\[entry\]\]\s*\nid = "xnu".*?^args = )"[^"]*"',
+                lambda m: m.group(1) + f'"{xnu_args}"',
+                text,
+                count=1,
+            )
         if "\n[ui]\n" not in text and not text.startswith("[ui]\n"):
             text = text.replace(
                 f'default = "{a.default}"\n',

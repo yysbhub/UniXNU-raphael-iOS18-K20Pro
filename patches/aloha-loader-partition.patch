@@ -273,32 +273,7 @@ diff --git a/Platforms/QcomModulePkg/Library/BootLib/BootLinux.c b/Platforms/Qco
 index 2e3003a4..cdbfa278 100644
 --- a/Platforms/QcomModulePkg/Library/BootLib/BootLinux.c
 +++ b/Platforms/QcomModulePkg/Library/BootLib/BootLinux.c
-@@ -142,6 +142,24 @@ QueryBootParams (UINT64 *KernelLoadAddr, UINT64 *KernelSizeReserved)
-     return FALSE;
-   }
- 
-+  if (KernelMemoryRegion.Length < 0x06000000) {
-+    EFI_PHYSICAL_ADDRESS AllocAddr = 0xC0000000;
-+    Status = gBS->AllocatePages (AllocateAddress, EfiLoaderData,
-+                                 EFI_SIZE_TO_PAGES (0x06000000), &AllocAddr);
-+    if (EFI_ERROR (Status)) {
-+      AllocAddr = 0xEFFFFFFF;
-+      Status = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderData,
-+                                   EFI_SIZE_TO_PAGES (0x06200000), &AllocAddr);
-+      if (!EFI_ERROR (Status)) {
-+        AllocAddr = (AllocAddr + 0x1FFFFF) & ~((UINT64)0x1FFFFF);
-+      }
-+    }
-+    if (!EFI_ERROR (Status)) {
-+      *KernelLoadAddr = AllocAddr;
-+      *KernelSizeReserved = 0x06000000;
-+      return TRUE;
-+    }
-+  }
-   *KernelLoadAddr = KernelMemoryRegion.Address;
-   *KernelSizeReserved = KernelMemoryRegion.Length;
- 
-@@ -940,11 +958,14 @@ BootLinux (BootInfo *Info)
+@@ -940,11 +940,14 @@ BootLinux (BootInfo *Info)
    Status = GetImage (Info,
                       &BootParamlistPtr.ImageBuffer,
                       (UINTN *)&BootParamlistPtr.ImageSize,
@@ -359,3 +334,18 @@ diff --git a/Platforms/QcomModulePkg/Include/Library/LocateDeviceTree.h b/Platfo
  #define SOC_MASK (0xffff)
  #define VARIANT_MASK (0x000000ff)
  #define VARIANT_MINOR_MASK (0x0000ff00)
+diff --git a/Platforms/SurfaceDuo1Pkg/Device/xiaomi-raphael/Library/PlatformMemoryMapLib/PlatformMemoryMapLib.c b/Platforms/SurfaceDuo1Pkg/Device/xiaomi-raphael/Library/PlatformMemoryMapLib/PlatformMemoryMapLib.c
+--- a/Platforms/SurfaceDuo1Pkg/Device/xiaomi-raphael/Library/PlatformMemoryMapLib/PlatformMemoryMapLib.c
++++ b/Platforms/SurfaceDuo1Pkg/Device/xiaomi-raphael/Library/PlatformMemoryMapLib/PlatformMemoryMapLib.c
+@@ -5,9 +5,8 @@
+     /* Name               Address     Length      HobOption        ResourceAttribute    ArmAttributes
+                                                           ResourceType          MemoryType */
+     /* DDR Regions */
+-    {"Kernel",            0x80000000, 0x02A00000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN}, /* Added */
+-    {"DBI Dump",          0x82A00000, 0x00D22000, NoHob,  MMAP_IO, INITIALIZED, Reserv, UNCACHED_UNBUFFERED_XN},
+-    {"HLOS 1",            0x83722000, 0x01FDE000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},
++    {"Kernel",            0x80000000, 0x04000000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN}, /* 64 MiB Android kernel+DTB */
++    {"HLOS 1",            0x84000000, 0x01700000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},
+     {"Hypervisor",        0x85700000, 0x00600000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE}, /* Added */
+     {"RAM Partition",     0x85D00000, 0x00200000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+     {"AOP",               0x85F00000, 0x00020000, AddMem, MEM_RES, WRITE_COMBINEABLE, Reserv, UNCACHED_UNBUFFERED_XN}, /* Added */
