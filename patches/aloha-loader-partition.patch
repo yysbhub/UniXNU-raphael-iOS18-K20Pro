@@ -210,20 +210,20 @@ index be884abd..62b9c39c 100644
 +    {
 +      Status = LinuxLoaderTryPayloadFile (&mBootFileBuffer, &mBootFileSize);
 +      if (Status == EFI_SUCCESS) {
-+        Info.NumLoadedImages = 2;
++        SetBootDevImage ();
 +        Info.Images[0].Name = "boot";
 +        Info.Images[0].ImageBuffer = mBootFileBuffer;
 +        Info.Images[0].ImageSize = mBootFileSize;
-+        Info.Images[1].Name = "recovery";
-+        Info.Images[1].ImageBuffer = mBootFileBuffer;
-+        Info.Images[1].ImageSize = mBootFileSize;
-+        DEBUG ((EFI_D_INFO, "LinuxLoader: Android.img from the payload volume (%u bytes)\n", (UINT32)mBootFileSize));
-+      } else {
-+        /* Diagnostic: the payload file could not be read. Hang here so the
-+         * device shows no fastboot menu, which tells the two failure paths
-+         * apart on the bench. */
-+        DEBUG ((EFI_D_ERROR, "LinuxLoader: Android.img not found, falling back\n"));
++        Info.NumLoadedImages = 1;
++        Info.HeaderVersion = ((boot_img_hdr *)mBootFileBuffer)->header_version;
++        DEBUG ((EFI_D_INFO, "LinuxLoader: Android.img (%u bytes, hv=%u)\n", (UINT32)mBootFileSize, Info.HeaderVersion));
 +        Status = LoadImageAndAuth (&Info);
++        ResetBootDevImage ();
++      } else {
++        Status = LoadImageAndAuth (&Info);
++      }
++      if (Status != EFI_SUCCESS) {
++        CHAR8 Tag[20]; AsciiSPrint (Tag, sizeof (Tag), "FAILA%08x", (UINT32)Status); FastbootMenuSetTag (Tag);
 +      }
 +    }
      if (Status != EFI_SUCCESS) {
@@ -322,3 +322,15 @@ index a7ffcb97..820b523d 100644
 +  AsciiStrnCpyS (mFastbootOptionTitle[0].Msg, MAX_MSG_SIZE, Tag, MAX_MSG_SIZE - 1);
 +}
 +
+diff --git a/Platforms/QcomModulePkg/Include/Library/LocateDeviceTree.h b/Platforms/QcomModulePkg/Include/Library/LocateDeviceTree.h
+--- a/Platforms/QcomModulePkg/Include/Library/LocateDeviceTree.h
++++ b/Platforms/QcomModulePkg/Include/Library/LocateDeviceTree.h
+@@ -66,7 +66,7 @@
+ #define DTBO_TABLE_MAGIC 0xD7B7AB1E
+ #define DTBO_CUSTOM_MAX 4
+ #define PLATFORM_FOUNDRY_SHIFT 16
+-#define DTBO_MAX_SIZE_ALLOWED (24 * 1024 * 1024)
++#define DTBO_MAX_SIZE_ALLOWED (64 * 1024 * 1024)
+ #define SOC_MASK (0xffff)
+ #define VARIANT_MASK (0x000000ff)
+ #define VARIANT_MINOR_MASK (0x0000ff00)
