@@ -273,7 +273,32 @@ diff --git a/Platforms/QcomModulePkg/Library/BootLib/BootLinux.c b/Platforms/Qco
 index 2e3003a4..cdbfa278 100644
 --- a/Platforms/QcomModulePkg/Library/BootLib/BootLinux.c
 +++ b/Platforms/QcomModulePkg/Library/BootLib/BootLinux.c
-@@ -940,11 +940,14 @@ BootLinux (BootInfo *Info)
+@@ -142,6 +142,24 @@ QueryBootParams (UINT64 *KernelLoadAddr, UINT64 *KernelSizeReserved)
+     return FALSE;
+   }
+ 
++  if (KernelMemoryRegion.Length < 0x06000000) {
++    EFI_PHYSICAL_ADDRESS AllocAddr = 0xC0000000;
++    Status = gBS->AllocatePages (AllocateAddress, EfiLoaderData,
++                                 EFI_SIZE_TO_PAGES (0x06000000), &AllocAddr);
++    if (EFI_ERROR (Status)) {
++      AllocAddr = 0xEFFFFFFF;
++      Status = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderData,
++                                   EFI_SIZE_TO_PAGES (0x06200000), &AllocAddr);
++      if (!EFI_ERROR (Status)) {
++        AllocAddr = (AllocAddr + 0x1FFFFF) & ~((UINT64)0x1FFFFF);
++      }
++    }
++    if (!EFI_ERROR (Status)) {
++      *KernelLoadAddr = AllocAddr;
++      *KernelSizeReserved = 0x06000000;
++      return TRUE;
++    }
++  }
+   *KernelLoadAddr = KernelMemoryRegion.Address;
+   *KernelSizeReserved = KernelMemoryRegion.Length;
+ 
+@@ -940,11 +958,14 @@ BootLinux (BootInfo *Info)
    Status = GetImage (Info,
                       &BootParamlistPtr.ImageBuffer,
                       (UINTN *)&BootParamlistPtr.ImageSize,
