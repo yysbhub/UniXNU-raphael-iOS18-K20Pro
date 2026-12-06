@@ -47,7 +47,11 @@ def main():
     p.add_argument("--loader", default=None, help="LinuxLoader.efi; boots the Android image from a payload file")
     p.add_argument("--android-boot", default=None, help="Android boot image file for the loader (file= mode)")
     p.add_argument("--out", required=True)
-    p.add_argument("--title", default="Redmi K20 Pro")
+    p.add_argument("--title", default="Redmi K20 Pro DualBoot")
+    p.add_argument("--ios-title", default="iOS 18.7.8")
+    p.add_argument("--android-title", default="Android")
+    p.add_argument("--default", default="android")
+    p.add_argument("--timeout", type=int, default=10)
     p.add_argument("--fat-mib", type=int, default=96)
     p.add_argument("--avbtool", default=None)
     p.add_argument("--partition-size", type=lambda v: int(v, 0), default=128 * 1024 ** 2)
@@ -77,10 +81,10 @@ def main():
         toml = tree / "EFI/UniXNU/unixnu.toml"
         text = toml.read_text()
         if a.loader and a.android_boot:
-            entry = '''
+            entry = f'''
 [[entry]]
 id = "android"
-title = "Android"
+title = "{a.android_title}"
 type = "efi"
 path = "Payloads/LinuxLoader.efi"
 args = "file=Android.img"
@@ -89,18 +93,26 @@ args = "file=Android.img"
             cmdline = Path(a.android_cmdline_file).read_text().strip()
             if '"' in cmdline:
                 raise SystemExit("android cmdline contains a quote")
+            initrd_line = 'initrd = "Payloads/android/Android.ramdisk"\n' if a.android_ramdisk else ""
             entry = f'''
 [[entry]]
 id = "android"
-title = "Android"
+title = "{a.android_title}"
 type = "linux"
 path = "Payloads/android/Image"
-initrd = "Payloads/android/Android.ramdisk"
-dtb = "Payloads/android/Android.dtb"
+{initrd_line}dtb = "Payloads/android/Android.dtb"
 args = "{cmdline}"
 '''
         import re
-        text = re.sub(r"(?m)^timeout = \d+$", "timeout = 5", text)
+        text = re.sub(r"(?m)^timeout = -?\d+$", f"timeout = {a.timeout}", text)
+        text = re.sub(r'(?m)^default = ".*"$', f'default = "{a.default}"', text)
+        text = re.sub(r'(?m)^title = "Redmi K20 Pro - Heartwood"$', f'title = "{a.ios_title}"', text)
+        if "\n[ui]\n" not in text and not text.startswith("[ui]\n"):
+            text = text.replace(
+                f'default = "{a.default}"\n',
+                f'default = "{a.default}"\n[ui]\ntitle = "{a.title}"\n',
+                1,
+            )
         toml.write_text(text.rstrip("\n") + "\n" + entry)
 
         newfat = work / "new-fat.img"
@@ -115,8 +127,10 @@ args = "{cmdline}"
             run(["mcopy", "-o", "-i", str(newfat), a.android_boot, "::/Android.img"], env=env)
         else:
             run(["mmd", "-i", str(newfat), "::/EFI/UniXNU/Payloads/android"], env=env)
-            for src, dst in ((a.android_image, "Image"), (a.android_dtb, "Android.dtb"),
-                             (a.android_ramdisk, "Android.ramdisk")):
+            copies = [(a.android_image, "Image"), (a.android_dtb, "Android.dtb")]
+            if a.android_ramdisk:
+                copies.append((a.android_ramdisk, "Android.ramdisk"))
+            for src, dst in copies:
                 run(["mcopy", "-o", "-i", str(newfat), src, f"::/EFI/UniXNU/Payloads/android/{dst}"], env=env)
         run(["mcopy", "-o", "-i", str(newfat), str(toml), "::/EFI/UniXNU/unixnu.toml"], env=env)
         back = run(["mtype", "-i", str(newfat), "::/EFI/UniXNU/unixnu.toml"], env=env)

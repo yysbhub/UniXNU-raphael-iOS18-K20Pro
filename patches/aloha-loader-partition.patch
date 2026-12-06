@@ -222,7 +222,7 @@ index be884abd..62b9c39c 100644
 +        /* Diagnostic: the payload file could not be read. Hang here so the
 +         * device shows no fastboot menu, which tells the two failure paths
 +         * apart on the bench. */
-+        CpuDeadLoop ();
++        DEBUG ((EFI_D_ERROR, "LinuxLoader: Android.img not found, falling back\n"));
 +        Status = LoadImageAndAuth (&Info);
 +      }
 +    }
@@ -302,7 +302,7 @@ index a7ffcb97..820b523d 100644
  
  STATIC MENU_MSG_INFO mFastbootOptionTitle[] = {
 -    {{"Start"},
-+    {{"ZXCVB"},
++    {{"Start"},
       BIG_FACTOR,
       BGR_GREEN,
       BGR_BLACK,
