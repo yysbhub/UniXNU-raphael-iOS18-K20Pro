@@ -156,7 +156,9 @@ jobs:
           # Bring-up diagnostics: after a failed entry UniXNU shows DarwinBoot's
           # failing step, the UEFI free-memory runs and its last log lines.
           git -C unixnu apply ../patches/unixnu-diag.patch
-          echo "diagnostic patches applied"
+          # Graphical dark OLED dual-boot selector UI (Apple/Android cards + countdown bar).
+          git -C unixnu apply ../patches/unixnu-dualboot-ui.patch
+          echo "diagnostic and dual-boot UI patches applied"
           sed -i 's|^TARGET_DEVICE = .*|TARGET_DEVICE = "${{ inputs.device }}"|' board.toml
           grep -n 'TARGET_DEVICE' board.toml
           # board.toml keeps FDT = raphael.dtb (the real K20 Pro hardware tree),
