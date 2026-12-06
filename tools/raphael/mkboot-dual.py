@@ -129,7 +129,13 @@ args = "{cmdline}"
                 f'default = "{a.default}"\n[ui]\ntitle = "{a.title}"\n',
                 1,
             )
-        toml.write_text(text.rstrip("\n") + "\n" + entry)
+        # Put Android right above iOS (first [[entry]]) so Android and iOS sit adjacent at the top.
+        idx = text.find("[[entry]]")
+        if idx != -1:
+            text = text[:idx] + entry.lstrip("\n") + "\n" + text[idx:]
+        else:
+            text = text.rstrip("\n") + "\n" + entry
+        toml.write_text(text)
 
         newfat = work / "new-fat.img"
         with open(newfat, "wb") as fh:
